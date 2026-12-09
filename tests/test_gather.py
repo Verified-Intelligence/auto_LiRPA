@@ -1,9 +1,11 @@
 """Test bounds for gather/index_select operators."""
 
+import pytest
 import torch
 from torch import nn
 
 from auto_LiRPA import BoundedModule, BoundedTensor
+from auto_LiRPA.operators.base import OperatorCapabilityError
 from auto_LiRPA.perturbations import PerturbationLpNorm
 from testcase import TestCase, DEFAULT_DEVICE, DEFAULT_DTYPE
 
@@ -16,6 +18,62 @@ class IndexSelectModel(nn.Module):
 
     def forward(self, x):
         return torch.index_select(x, self.axis, self.indices)
+
+
+class RuntimeGatherModel(nn.Module):
+    def __init__(self, elementwise):
+        super().__init__()
+        self.elementwise = elementwise
+
+    def forward(self, x, indices):
+        x = x + 1
+        if self.elementwise:
+            return torch.gather(x, 1, indices)
+        return torch.index_select(x, 1, indices)
+
+
+@pytest.mark.parametrize('method', ('IBP', 'forward', 'CROWN'))
+@pytest.mark.parametrize('elementwise', (False, True),
+                         ids=('index_select', 'gather'))
+def test_gather_requires_fixed_runtime_indices(method, elementwise):
+    """Data bounds follow fixed indices; uncertain runtime indices are rejected."""
+    lower = torch.tensor([[1., 2., 3.], [4., 5., 6.]])
+    upper = lower + 1
+    x = (lower + upper) / 2
+    indices = (torch.tensor([[0, 2], [2, 0]]) if elementwise
+               else torch.tensor([0, 2]))
+    model = BoundedModule(
+        RuntimeGatherModel(elementwise), (x, indices), device='cpu')
+    bounded_x = BoundedTensor(
+        x, PerturbationLpNorm(x_L=lower, x_U=upper))
+    expected_lower = (torch.tensor([[2., 4.], [7., 5.]]) if elementwise
+                      else torch.tensor([[2., 4.], [5., 7.]]))
+    expected_upper = expected_lower + 1
+    lb, ub = model.compute_bounds(x=(bounded_x, indices), method=method)
+    torch.testing.assert_close(lb, expected_lower)
+    torch.testing.assert_close(ub, expected_upper)
+
+    # The nominal indices stay valid, while their input domain permits other
+    # feature selections. Binding supplies the perturbation after conversion.
+    bounded_indices = BoundedTensor(
+        indices, PerturbationLpNorm(
+            x_L=torch.zeros_like(indices), x_U=torch.full_like(indices, 2)))
+    with pytest.raises(OperatorCapabilityError, match='fixed indices'):
+        model.compute_bounds(x=(bounded_x, bounded_indices), method=method)
+    with pytest.raises(OperatorCapabilityError, match='fixed indices'):
+        model.compute_bounds(method=method)
+
+    # A target upstream of the gather still has valid data bounds.
+    data_target = model[model.output_name[0]].inputs[0].name
+    lb, ub = model.compute_bounds(
+        method=method, final_node_name=data_target)
+    torch.testing.assert_close(lb, lower + 1)
+    torch.testing.assert_close(ub, upper + 1)
+
+    # Rebinding fixed indices restores the supported computation.
+    lb, ub = model.compute_bounds(x=(bounded_x, indices), method=method)
+    torch.testing.assert_close(lb, expected_lower)
+    torch.testing.assert_close(ub, expected_upper)
 
 
 class TestGather(TestCase):

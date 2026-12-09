@@ -192,22 +192,8 @@ class Patches:
                            padding_pos_masked=self.padding_pos_masked
                            and other.padding_pos_masked)
         else:
-            assert self.inserted_zeros == 0
-            assert not is_shape_used(self.output_padding)
-            # Patches has shape (out_c, batch, out_h, out_w, in_c, h, w).
-            input_shape = other.shape[3:]
-            matrix = other
-            pieces = self.patches
-            if pieces.ndim == 9:
-                pieces = pieces.transpose(0, 1)
-                pieces = pieces.view(pieces.shape[0], -1, pieces.shape[3], pieces.shape[4], pieces.shape[5]*pieces.shape[6], pieces.shape[7], pieces.shape[8]).transpose(0,1)
-            if pieces.ndim == 8:
-                pieces = pieces.transpose(0, 1)
-                pieces = pieces.view(pieces.shape[0], -1, pieces.shape[3], pieces.shape[4], pieces.shape[5], pieces.shape[6], pieces.shape[7]).transpose(0,1)
-            A1_matrix = patches_to_matrix(
-                pieces, input_shape, self.stride, self.padding,
-                output_shape=self.output_shape, unstable_idx=self.unstable_idx)
-            return A1_matrix.transpose(0, 1) + matrix
+            # Backward coefficients place the specification axis before batch.
+            return self.to_matrix(other.shape[2:]).transpose(0, 1) + other
 
     def __str__(self):
         return (
@@ -282,10 +268,18 @@ class Patches:
         return new_obj
 
     def to_matrix(self, input_shape):
-        assert not is_shape_used(self.output_padding)
+        """Return compact (batch, spec, channel, height, width) coefficients.
+
+        The last two dimensions of ``input_shape`` give the real input grid.
+        Dense specs follow channel/row/column order; sparse specs retain their
+        supplied order. The result preserves gradients through patch values.
+        """
+        if self.identity or self.patches is None:
+            raise NotImplementedError('Matrix conversion requires materialized patches')
         return patches_to_matrix(
             self.patches, input_shape, self.stride, self.padding,
-            self.output_shape, self.unstable_idx, self.inserted_zeros
+            self.output_shape, self.unstable_idx, self.inserted_zeros,
+            self.output_padding,
         )
 
     def simplify(self):
@@ -448,24 +442,26 @@ def compute_patches_stride_padding(input_shape, patches_padding, patches_stride,
 
 
 def patches_to_matrix(pieces, input_shape, stride, padding, output_shape=None,
-                      unstable_idx=None, inserted_zeros=0):
-    """Converting a Patches piece into a full dense matrix."""
+                      unstable_idx=None, inserted_zeros=0, output_padding=0):
+    """Gather patch coefficients onto the real input grid.
 
-    # torch.as_strided may cause unpredictable error under deterministic mode,
-    # so we temporarily disable it.
-    deterministic = torch.are_deterministic_algorithms_enabled()
-    torch.use_deterministic_algorithms(False)
+    - ``pieces``: dense (out_channel, batch, out_height, out_width, channel,
+      kh, kw) or sparse (spec, batch, channel, kh, kw) materialized patches.
+      Dense Jacobian patches also carry leading output and input component
+      axes, which are merged into the corresponding channel axes.
+    - ``input_shape``: real input height and width in its last two dimensions.
+    - ``stride``, ``padding``, ``inserted_zeros``, ``output_padding``: integer
+      patch-grid geometry; output_padding counts cropped output windows.
+    - ``output_shape``: full specification output shape.
+    - ``unstable_idx``: sparse (out_channel, row, column) coordinates.
 
-    padding = unify_shape(padding)
+    Return (batch, spec, channel, height, width) coefficients backed by exactly
+    the real-grid allocation, preserving gradients. Dense specs follow
+    channel/row/column order; sparse specs retain supplied order and repeats.
+    """
     if isinstance(stride, int):
         stride = (stride, stride)
     else:
-        # patches_to_matrix() builds a 2D sliding-window view, so stride must
-        # remain a true (height, width) quantity here.
-        #
-        # If a 4-tuple stride reaches this path, interpret it as padding-layout
-        # metadata "(left, right, top, bottom)" and convert it to
-        # "(stride_h, stride_w)".
         stride = tuple(stride)
         if len(stride) == 4:
             warnings.warn(
@@ -478,73 +474,68 @@ def patches_to_matrix(pieces, input_shape, stride, padding, output_shape=None,
             )
             stride = (stride[2], stride[0])
         assert len(stride) == 2
-    stride_h, stride_w = stride
-
-    if pieces.ndim == 9:
-        # Squeeze two additional dimensions for output and input respectively
-        assert pieces.shape[1] == 1 and pieces.shape[5] == 1
-        pieces = pieces.reshape(
-            pieces.shape[0], *pieces.shape[2:5],
-            *pieces.shape[6:]
-        )
-
-    if unstable_idx is None:
-        assert pieces.ndim == 7
-        # Non-sparse pieces, with shape (out_c, batch, out_h, out_w, c, h, w).
-        output_channel, batch_size, output_x, output_y = pieces.shape[:4]
+    sparse = unstable_idx is not None
+    if pieces is not None and not sparse and pieces.ndim in (8, 9):
+        # Jacobian axes are (output_component, batch, out_c, out_h, out_w,
+        # [input_component,] in_c, kh, kw).
+        shape = pieces.shape
+        channels = shape[5] * shape[6] if pieces.ndim == 9 else shape[5]
+        pieces = pieces.transpose(1, 2).reshape(
+            shape[0] * shape[2], shape[1], *shape[3:5], channels, *shape[-2:])
+    if pieces is None or pieces.ndim != (5 if sparse else 7):
+        raise NotImplementedError('Expected materialized sparse or dense 2-D patches')
+    channels = pieces.shape[-3]
+    height, width = map(int, input_shape[-2:])
+    stride_y, stride_x = stride
+    pad_left, _, pad_top, _ = unify_shape(padding)
+    crop_left, _, crop_top, _ = unify_shape(output_padding)
+    if sparse:
+        output_y, output_x = tuple(index.to(pieces.device) for index in unstable_idx[1:])
+        source = pieces
     else:
-        batch_size = pieces.shape[1]
-        output_channel, output_x, output_y = output_shape[1:]
-    input_channel, kernel_x, kernel_y = pieces.shape[-3:]
-    input_x, input_y = input_shape[-2:]
-
-    if inserted_zeros > 0:
-        input_x, input_y = (input_x - 1) * (inserted_zeros + 1) + 1, (input_y - 1) * (inserted_zeros + 1) + 1
-
-    if unstable_idx is None:
-        # Fix all patches in a full A matrix.
-        A_matrix = torch.zeros(batch_size, output_channel, output_x, output_y, input_channel, (input_x + padding[2] + padding[3]) * (input_y + padding[0] + padding[1]), device=pieces.device, dtype=pieces.dtype)
-        # Save its orignal stride.
-        orig_stride = A_matrix.stride()
-        # This is the main trick - we create a *view* of the original matrix, and it contains all sliding windows for the convolution.
-        # Since we only created a view (in fact, only metadata of the matrix changed), it should be very efficient.
-        # The flattened padded input is row-major. Advancing one patch row must
-        # therefore move by "padded width * height stride", while advancing one
-        # patch column moves by the width stride alone.
-        matrix_strided = torch.as_strided(A_matrix, [batch_size, output_channel, output_x, output_y, output_x, output_y, input_channel, kernel_x, kernel_y], [orig_stride[0], orig_stride[1], orig_stride[2], orig_stride[3], (input_y + padding[0] + padding[1]) * stride_h, stride_w, orig_stride[4], input_y + padding[0] + padding[1], 1])
-        # Now we need to fill the conv kernel parameters into the last three dimensions of matrix_strided.
-        first_indices = torch.arange(output_x * output_y, device=pieces.device)
-        second_indices = torch.div(first_indices, output_y, rounding_mode="trunc")
-        third_indices = torch.fmod(first_indices, output_y)
-        # pieces have shape (out_c, batch, out_h, out_w, c, h, w).
-        pieces = pieces.transpose(0, 1)   # pieces has the out_c dimension at the front, need to move it to the second.
-        matrix_strided[:,:,second_indices,third_indices,second_indices,third_indices,:,:,:] = pieces.reshape(*pieces.shape[:2], -1, *pieces.shape[4:])
-        A_matrix = A_matrix.view(batch_size, output_channel * output_x * output_y, input_channel, input_x + padding[2] + padding[3], input_y + padding[0] + padding[1])
+        output_height, output_width = pieces.shape[2:4]
+        output_y = torch.arange(output_height, device=pieces.device, dtype=torch.long)
+        output_x = torch.arange(output_width, device=pieces.device, dtype=torch.long)
+        source = pieces.permute(0, 2, 3, 1, 4, 5, 6)
+    # Invert (output + crop)*stride - padding + kernel_offset = spacing*input.
+    spacing = inserted_zeros + 1
+    local_y = spacing * torch.arange(height, device=pieces.device, dtype=torch.long)[None, :] - (
+        (output_y + crop_top) * stride_y - pad_top)[:, None]
+    local_x = spacing * torch.arange(width, device=pieces.device, dtype=torch.long)[None, :] - (
+        (output_x + crop_left) * stride_x - pad_left)[:, None]
+    if (local_y.is_floating_point() or local_y.is_complex()
+            or local_x.is_floating_point() or local_x.is_complex()):
+        raise ValueError('Patch-grid coordinates must be integers')
+    kh, kw = pieces.shape[-2:]
+    if sparse:
+        local_y = local_y[:, None, None, :, None]
+        local_x = local_x[:, None, None, None, :]
     else:
-        # Fill only a selection of patches.
-        # Create only a partial A matrix.
-        unstable_size = unstable_idx[0].numel()
-        A_matrix = torch.zeros(batch_size, unstable_size, input_channel, (input_x + padding[2] + padding[3]) * (input_y + padding[0] + padding[1]), device=pieces.device, dtype=pieces.dtype)
-        # Save its orignal stride.
-        orig_stride = A_matrix.stride()
-        # This is the main trick - we create a *view* of the original matrix, and it contains all sliding windows for the convolution.
-        # Since we only created a view (in fact, only metadata of the matrix changed), it should be very efficient.
-        # Same row-major reasoning for the sparse unstable-index path.
-        matrix_strided = torch.as_strided(A_matrix, [batch_size, unstable_size, output_x, output_y, input_channel, kernel_x, kernel_y], [orig_stride[0], orig_stride[1], (input_y + padding[0] + padding[1]) * stride_h, stride_w, orig_stride[2], input_y + padding[0] + padding[1], 1])
-        # pieces have shape (unstable_size, batch, c, h, w).
-        first_indices = torch.arange(unstable_size, device=pieces.device)
-        matrix_strided[:,first_indices,unstable_idx[1],unstable_idx[2],:,:,:] = pieces.transpose(0, 1).to(matrix_strided)
-        A_matrix = A_matrix.view(batch_size, unstable_size, input_channel, input_x + padding[2] + padding[3], input_y + padding[0] + padding[1])
-
-    A_matrix = A_matrix[:,:,:,padding[2]:input_x + padding[2],padding[0]:input_y + padding[0]]
-
-    if inserted_zeros > 0:
-        A_matrix = A_matrix[:,:,:, ::(inserted_zeros+1), ::(inserted_zeros+1)]
-
-    # Re-enable deterministic if needed.
-    torch.use_deterministic_algorithms(deterministic)
-
-    return A_matrix
+        local_y = local_y[None, :, None, None, None, :, None]
+        local_x = local_x[None, None, :, None, None, None, :]
+    valid = (local_y >= 0) & (local_y < kh) & (local_x >= 0) & (local_x < kw)
+    # Both gather paths use integer patch-grid coordinates.
+    iy = local_y.clamp(0, kh - 1).long()
+    ix = local_x.clamp(0, kw - 1).long()
+    prefix = source.shape[:-2]
+    try:
+        # Flatten the kernel as a view while retaining the source allocation.
+        flat = source.view(*prefix, kh * kw)
+    except RuntimeError:
+        # Spatially strided kernels use one row of temporary gathers at a time.
+        result = pieces.new_empty((*prefix, height, width))
+        for row in range(height):
+            selected = source.gather(
+                -2, iy[..., row:row + 1, :].expand(*prefix, 1, kw))
+            selected = selected.gather(-1, ix.expand(*prefix, 1, width))
+            result[..., row:row + 1, :] = selected.masked_fill_(
+                ~valid[..., row:row + 1, :], 0)
+    else:
+        # Shared spatial indices keep index storage compact across batch/channels.
+        index = (iy * kw + ix).flatten(-2)
+        result = flat.gather(-1, index.expand(*prefix, height * width))
+        result = result.view(*prefix, height, width).masked_fill_(~valid, 0)
+    return result.view(-1, pieces.shape[1], channels, height, width).transpose(0, 1)
 
 
 def check_patch_biases(lb, ub, lower_b, upper_b):
@@ -580,12 +571,13 @@ def inplace_unfold(image, kernel_size, stride=1, padding=0, inserted_zeros=0, ou
     if isinstance(stride, int):
         stride = (stride, stride)  # (height direction, width direction).
     assert len(kernel_size) == 2 and len(padding) == 4 and len(stride) == 2
-    # Make sure the image is large enough for the kernel.
-    assert image.size(2) + padding[2] + padding[3] >= kernel_size[0] and image.size(3) + padding[0] + padding[1] >= kernel_size[1]
     if inserted_zeros > 0:
         # We first need to insert zeros in the image before unfolding.
         image = insert_zeros(image, inserted_zeros)
         # padding = (padding[0], padding[1] + 1, padding[2], padding[3] + 1)
+    # The kernel must fit the padded, zero-inserted input grid.
+    assert (image.size(2) + padding[2] + padding[3] >= kernel_size[0]
+            and image.size(3) + padding[0] + padding[1] >= kernel_size[1])
     # Compute the number of patches.
     # Formulation: https://pytorch.org/docs/stable/generated/torch.nn.Unfold.html#torch.nn.Unfold
     patches_h = int((image.size(2) + padding[2] + padding[3] - (kernel_size[0] - 1) - 1) / stride[0] + 1)

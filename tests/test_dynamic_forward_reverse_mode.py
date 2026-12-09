@@ -493,7 +493,7 @@ def test_search_preserves_existing_alpha_metadata_options_and_gradients(fail, gi
         p.grad = torch.full_like(p, 7.)
     options = bm.bound_opts
     fields = ('alpha', 'alpha_lookup_idx', 'alpha_indices', 'opt_stage',
-              'relu_options', 'options')
+              'options', 'bound_opts')
     before = [{k: getattr(r, k) for k in fields} for r in bm.relus]
     alpha_values = [{k: a.clone() for k, a in r.alpha.items()} for r in bm.relus]
     grads = [(p, p.grad, p.grad.clone()) for p in bm.parameters()]
@@ -525,6 +525,17 @@ def test_search_preserves_existing_alpha_metadata_options_and_gradients(fail, gi
     finally:
         for p, _, _ in grads:
             p.grad = None
+
+
+@pytest.mark.parametrize('method', ['alpha-CROWN', 'dynamic-forward-optimized'])
+def test_network_shared_alpha_requires_relu_relaxations(method):
+    """Network-wide alpha banks use the ReLU shared-slope parameterization."""
+    x = torch.zeros(1, 1, dtype=_DT)
+    bm = BoundedModule(nn.Tanh(), x, device='cpu', bound_opts={
+        'optimize_bound_args': {'use_shared_alpha': 'network'}})
+    bx = BoundedTensor(x, PerturbationLpNorm(x_L=x - 1, x_U=x + 1))
+    with pytest.raises(NotImplementedError, match='ReLU only'):
+        bm.compute_bounds(x=(bx,), method=method)
 
 
 def test_native_optimizer_shares_across_queries_nodes_and_sides():

@@ -66,7 +66,10 @@ parser.add_argument('--layer_norm', type=str, default='no_var',
                     choices=['standard', 'no', 'no_var'])
 parser.add_argument('--loss_fusion', action='store_true')
 parser.add_argument('--dropout', type=float, default=0.1)
-parser.add_argument('--bound_opts_relu', type=str, default='zero-lb')
+parser.add_argument('--relu_lower_bound_init', type=str, default='zero-lb',
+                    choices=['adaptive', 'zero-lb', 'one-lb'])
+parser.add_argument('--same_slope', action='store_true',
+                    help='require lower and upper relaxations to share a slope')
 
 args = parser.parse_args()
 
@@ -113,7 +116,8 @@ ptb = PerturbationSynonym(budget=args.budget)
 dummy_embeddings = BoundedTensor(dummy_embeddings, ptb)
 model_ori = model.model_from_embeddings
 bound_opts = {
-    'activation_bound_option': args.bound_opts_relu,
+    'relu': {'lower_bound_init': args.relu_lower_bound_init},
+    'same_slope': args.same_slope,
     'exp': 'no-max-input',
     'softmax': 'complex',
     'fixed_reducemax_index': True

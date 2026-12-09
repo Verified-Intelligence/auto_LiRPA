@@ -1,11 +1,64 @@
 import torch
 import torch.nn as nn
 import numpy as np
+import pytest
 
 from auto_LiRPA import BoundedModule, BoundedTensor
 from auto_LiRPA.perturbations import PerturbationLpNorm
 from auto_LiRPA.patches import Patches
+from auto_LiRPA.operators.base import Bound
+from auto_LiRPA.operators.relu import BoundRelu
 from testcase import TestCase, DEFAULT_DEVICE, DEFAULT_DTYPE
+
+
+@pytest.mark.parametrize('reuse_alpha', [False, True])
+@pytest.mark.parametrize('sign', [-1.0, 1.0])
+@pytest.mark.parametrize('sparse', [False, True])
+@pytest.mark.parametrize('relaxation', ['adaptive', 'same-slope'])
+def test_relu_patches_have_zero_padding_coefficients(
+        reuse_alpha, sign, sparse, relaxation):
+    """Fixed and saved-alpha ReLU slopes keep padding coefficients zero."""
+    source = Bound()
+    source.lower = torch.full((1, 1, 2, 2), -1.0)
+    source.upper = torch.full((1, 1, 2, 2), 3.0)
+    relu = BoundRelu({}, [source], options={
+        'same_slope': relaxation == 'same-slope',
+        'optimize_bound_args': {'use_shared_alpha': False}})
+    start = Bound()
+    start.name = 'output'
+    if reuse_alpha:
+        relu.opt_stage = 'reuse'
+        relu.alpha = {start.name: torch.full((2, 1, 1, 1, 2, 2), 0.25)}
+        relu.alpha_lookup_idx = {start.name: None}
+    # Sparse patches select the upper-right and lower-left output positions.
+    indices = (torch.tensor([0, 0]), torch.tensor([0, 1]), torch.tensor([1, 0]))
+    shape = (2, 1, 1, 3, 3) if sparse else (1, 1, 2, 2, 1, 3, 3)
+    coefficients = torch.full(shape, sign)
+    patches = Patches(coefficients, stride=1, padding=1,
+                      shape=coefficients.shape, output_shape=(1, 1, 2, 2),
+                      unstable_idx=indices if sparse else None)
+    [(lower, upper)], lower_bias, upper_bias = relu.bound_backward(
+        patches, patches, source, start_node=start)
+    valid = torch.tensor([
+        [[0., 0., 0.], [0., 1., 1.], [0., 1., 1.]],
+        [[0., 0., 0.], [1., 1., 0.], [1., 1., 0.]],
+        [[0., 1., 1.], [0., 1., 1.], [0., 0., 0.]],
+        [[1., 1., 0.], [1., 1., 0.], [0., 0., 0.]],
+    ]).reshape(1, 1, 2, 2, 1, 3, 3)
+    if sparse:
+        valid = valid[0, :, indices[1], indices[2]].permute(1, 0, 2, 3, 4)
+    lower_slope = 0.25 if reuse_alpha else (0.75 if relaxation == 'same-slope' else 1.0)
+    upper_slope = lower_slope if relaxation == 'same-slope' else 0.75
+    intercept = 4 * max(upper_slope, 3 * (1 - upper_slope))
+    torch.testing.assert_close(lower.patches, valid * sign * (
+        lower_slope if sign > 0 else upper_slope))
+    torch.testing.assert_close(upper.patches, valid * sign * (
+        upper_slope if sign > 0 else lower_slope))
+    torch.testing.assert_close(lower_bias, torch.full_like(
+        lower_bias, -intercept if sign < 0 else 0.))
+    torch.testing.assert_close(upper_bias, torch.full_like(
+        upper_bias, intercept if sign > 0 else 0.))
+    assert lower.padding_pos_masked and upper.padding_pos_masked
 
 
 class _DisablePaddedAttr:

@@ -22,10 +22,23 @@ import torch._C as _C
 
 
 class BoundedTensor(Tensor):
+    """A model input together with its perturbation set ``ptb``.
+
+    By default the bounded tensor is a new leaf holding ``x``'s data, so
+    gradients of the bounds stop at it. With ``detach=False`` it is a view of
+    ``x`` that keeps ``x``'s autograd history: gradients of the bounds with
+    respect to the center reach the tensors ``x`` was computed from, also
+    through ``clone()``. For
+    example, ``BoundedTensor(w.t().expand(batch, *w.t().shape), ptb,
+    detach=False)`` perturbs one copy of a weight ``w`` per sample while
+    training still updates ``w``.
+    """
     @staticmethod
     # We need to override the __new__ method since Tensor is a C class
-    def __new__(cls, x, ptb=None, *args, **kwargs):
+    def __new__(cls, x, ptb=None, *args, detach=True, **kwargs):
         if isinstance(x, Tensor):
+            if not detach:
+                return x.as_subclass(cls)
             tensor = super().__new__(cls, [], *args, **kwargs)
             tensor.data = x.data
             tensor.requires_grad = x.requires_grad
@@ -33,7 +46,7 @@ class BoundedTensor(Tensor):
         else:
             return super().__new__(cls, x, *args, **kwargs)
 
-    def __init__(self, x, ptb=None):
+    def __init__(self, x, ptb=None, *, detach=True):  # pylint: disable=unused-argument
         self.ptb = ptb
 
     def __repr__(self):
@@ -43,30 +56,70 @@ class BoundedTensor(Tensor):
             return '<BoundedTensor: {}, no ptb>'.format(super().__repr__())
 
     def clone(self, *args, **kwargs):
-        tensor = BoundedTensor(super().clone(*args, **kwargs), copy.deepcopy(self.ptb))
-        return tensor
+        # A leaf clones to a new leaf, as before. A bounded tensor with
+        # autograd history (detach=False) keeps that history in the clone.
+        return BoundedTensor(super().clone(*args, **kwargs),
+                             copy.deepcopy(self.ptb), detach=self.is_leaf)
 
-    def _func(self, func, *args, **kwargs):
-        temp = func(*args, **kwargs)
-        new_obj = temp.as_subclass(BoundedTensor)
-        new_obj.ptb = self.ptb
-        new_obj.requires_grad_(temp.requires_grad)
-        return new_obj
-
-    # Copy to other devices with perturbation
     def to(self, *args, **kwargs):
-        converted = self._func(super().to, *args, **kwargs)
-        converted.ptb = copy.copy(self.ptb)
-        # TODO: Move conversion of owned input-specification state to an
-        # explicit Perturbation copy/conversion interface.
-        for attr in ('x_L', 'x_U', 'eps'):
-            value = getattr(converted.ptb, attr, None)
-            if isinstance(value, Tensor):
-                result = value.to(*args, **kwargs)
-                if not value.is_floating_point() and not value.is_complex():
-                    result = result.to(dtype=value.dtype)
-                setattr(converted.ptb, attr, result)
+        """Move or cast the nominal value together with its input domain.
+
+        Unconstrained Lp, L0 and affine inputs support conversion. Dtype casts
+        define a domain in the target precision using ordinary tensor rounding.
+        Other domains must be constructed at the target device and dtype;
+        a no-op on their nominal tensor keeps the original bounded input.
+        """
+        return self._with_converted_domain(super().to(*args, **kwargs), *args, **kwargs)
+
+    def _with_converted_domain(self, result, *args, **kwargs):
+        # A subclass can add domain-defining tensors, so conversion is an
+        # explicit opt-in by each concrete perturbation type.
+        ptb = self.ptb
+        if ptb is not None:
+            hook = vars(type(ptb)).get('_copy_with_converted_inputs')
+            kwargs.pop('memory_format', None)  # Layout applies to the nominal value.
+
+            def convert(value, *, preserve_dtype=False):
+                if not isinstance(value, Tensor):
+                    return value
+                if preserve_dtype:
+                    return value.to(device=result.device, copy=kwargs.get('copy', False))
+                return value.to(*args, **kwargs)
+
+            ptb = NotImplemented if hook is None else hook(ptb, convert)
+            if ptb is NotImplemented:
+                if result is self:
+                    return self
+                raise NotImplementedError(
+                    f'Construct {type(self.ptb).__name__} on the target device '
+                    'and dtype for this input domain')
+        converted = result.as_subclass(BoundedTensor)
+        converted.ptb = ptb
         return converted
+
+    def cpu(self, memory_format=torch.preserve_format):
+        return self.to(device='cpu', memory_format=memory_format)
+
+    def cuda(self, device=None, non_blocking=False, memory_format=torch.preserve_format):
+        result = super().cuda(device, non_blocking, memory_format=memory_format)
+        return self._with_converted_domain(result, device=result.device, non_blocking=non_blocking)
+
+    def type(self, *args, **kwargs):
+        """Query the tensor type or cast it together with its input domain."""
+        result = super().type(*args, **kwargs)
+        if isinstance(result, str):
+            return result
+        # The specification uses the native cast's resolved target and transfer flag.
+        non_blocking = kwargs.get('non_blocking', kwargs.get('async', False))
+        if len(args) > 1:
+            non_blocking = args[1]
+        return self._with_converted_domain(
+            result, device=result.device, dtype=result.dtype,
+            non_blocking=non_blocking)
+
+    def type_as(self, other):
+        """Cast to the reference tensor's dtype/device with the input domain."""
+        return self.to(other)
 
     def double(self):
         return self.to(dtype=torch.float64)

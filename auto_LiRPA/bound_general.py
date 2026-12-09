@@ -40,6 +40,21 @@ from .optimized_bounds import default_optimize_bound_args
 warnings.simplefilter('once')
 
 
+def _tighten_with_reference(ref_lower, ref_upper, lower, upper):
+    """Intersect endpoints and differentiate only finite computed bounds."""
+    def retain_gradient(selected, computed):
+        if not torch.is_grad_enabled() or not computed.requires_grad:
+            return selected
+        finite = torch.where(torch.isfinite(computed), computed, 0.)
+        # Subtract the zero-valued gradient term to preserve signed endpoints.
+        return selected - (finite.detach() - finite)
+
+    with torch.no_grad():
+        selected_lower = torch.maximum(ref_lower, lower)
+        selected_upper = torch.minimum(ref_upper, upper)
+    return retain_gradient(selected_lower, lower), retain_gradient(selected_upper, upper)
+
+
 class BoundedModule(nn.Module):
     """Bounded module with support for automatically computing bounds.
 
@@ -62,6 +77,9 @@ class BoundedModule(nn.Module):
         (subclasses of `Bound`).
 
     """
+
+    # Optional per-model policy for bound propagation.
+    relaxation_policy = None
 
     def __init__(self, model, global_input, bound_opts=None,
                 device='auto', verbose=False, custom_ops=None):
@@ -99,6 +117,9 @@ class BoundedModule(nn.Module):
             'verbosity': 1 if verbose else 0,
             'optimize_graph': {'optimizer': None},
             'compare_crown_with_ibp': False,
+            # Pair each nonlinear relaxation's lower and upper slopes within
+            # a propagation direction.
+            'same_slope': False,
             # Whether run an additional forward pass before computing bounds.
             'forward_before_compute_bounds': False,
             'clip_in_alpha_crown': False,
@@ -210,12 +231,24 @@ class BoundedModule(nn.Module):
     def nodes(self) -> List[Bound]:
         return self._modules.values()
 
-    def get_enabled_opt_act(self):
-        # Optimizable activations in the accumulated bound graph.
+    @staticmethod
+    def _supports_same_slope(node):
+        capability = getattr(node, '_supports_same_slope', None)
+        return capability is not None and capability()
+
+    @staticmethod
+    def _supports_optimized_same_slope(node):
+        capability = getattr(node, '_supports_optimized_same_slope', None)
+        return capability is not None and capability()
+
+    def get_enabled_alpha_activations(self):
+        """Return enabled alpha activations in the accumulated bound ancestors."""
         return [
             n for n in self.optimizable_activations
             if (n in self.bound_ancestors and n.perturbed
-                and not getattr(n, 'is_linear_op', False))
+                and not getattr(n, 'is_linear_op', False)
+                and (not self.bound_opts['same_slope']
+                     or self._supports_optimized_same_slope(n)))
         ]
 
     def get_optimizable_activations(self):
@@ -752,6 +785,12 @@ class BoundedModule(nn.Module):
         else:
             raise NotImplementedError(type(obj))
 
+    def bound_class(self, cls):
+        """Resolve an operator class for this graph."""
+        return cls
+
+    _convert_complex = False
+
     def _convert_nodes(self, model, global_input):
         r"""
         Returns:
@@ -760,7 +799,11 @@ class BoundedModule(nn.Module):
             nodesOut (list): List of output nodes
             template (object): Template to specify the output format
         """
-        global_input_cpu = self._to(global_input, 'cpu')
+        # Tracing evaluates nominal inputs on CPU. The bound graph owns the
+        # perturbations supplied on its execution device.
+        global_input_cpu = tuple(
+            self._to(x.as_subclass(Tensor) if isinstance(x, BoundedTensor) else x, 'cpu')
+            for x in global_input)
         if self.ori_training:
             model.train()
         else:
@@ -778,10 +821,10 @@ class BoundedModule(nn.Module):
         attr = {'device': self.device}
         for i, n in enumerate(nodesIn):
             if n.model_input_index is not None:
+                value = global_input[n.model_input_index]
                 nodesIn[i] = nodesIn[i]._replace(bound_node=BoundInput(
                     ori_name=nodesIn[i].ori_name,
-                    value=global_input[nodesIn[i].model_input_index],
-                    perturbation=nodesIn[i].perturbation,
+                    value=value, perturbation=getattr(value, 'ptb', None),
                     model_input_index=n.model_input_index,
                     options=self.bound_opts,
                     attr=attr))
@@ -800,7 +843,11 @@ class BoundedModule(nn.Module):
             attr = nodesOP[n].attr
             inputs = self._get_node_input(nodesOP, nodesIn, nodesOP[n])
             try:
-                if nodesOP[n].op in self.custom_ops:
+                key = ('aten::' + attr['operator']
+                       if nodesOP[n].op.startswith('aten::ATen') else nodesOP[n].op)
+                if key in self.custom_ops:
+                    op = self.custom_ops[key]
+                elif nodesOP[n].op in self.custom_ops:
                     op = self.custom_ops[nodesOP[n].op]
                 elif nodesOP[n].op in bound_op_map:
                     op = bound_op_map[nodesOP[n].op]
@@ -816,6 +863,8 @@ class BoundedModule(nn.Module):
                 logger.error('The node has an unsupported operation: %s',
                              nodesOP[n])
                 continue
+            if not self._convert_complex:
+                op = self.bound_class(op)
             attr['device'] = self.device
 
             # FIXME generalize
@@ -880,8 +929,12 @@ class BoundedModule(nn.Module):
                 complex_node = nodesOP[n]
 
                 finished = False
-                _nodesOP, _nodesIn, _nodesOut, _ = self._convert_nodes(
-                    nodesOP[n].model, nodesOP[n].input)
+                self._convert_complex = True
+                try:
+                    _nodesOP, _nodesIn, _nodesOut, _ = self._convert_nodes(
+                        nodesOP[n].model, nodesOP[n].input)
+                finally:
+                    self._convert_complex = False
                 # assuming each supported complex operation only has one output
                 assert len(_nodesOut) == 1
 
@@ -1098,6 +1151,9 @@ class BoundedModule(nn.Module):
                         node.lower, node.upper = self.backward_general(
                             node, newC, unstable_idx=unstable_idx,
                             apply_output_constraints_to=apply_output_constraints_to)
+                    if self.relaxation_policy is not None:
+                        node.lower, node.upper = self.relaxation_policy.sanitize(
+                            node.lower, node.upper)
                     if torch.any((node.upper - node.lower).abs() > 1e10):
                         if len(apply_output_constraints_to) > 0 and not best_of_oc_and_no_oc:
                             warnings.warn('Very weak bounds detected. This can potentially be '
@@ -1107,7 +1163,8 @@ class BoundedModule(nn.Module):
                     self.restore_sparse_bounds(
                         node, unstable_idx, unstable_size, ref_intermediate)
 
-                if self.bound_opts['compare_crown_with_ibp']:
+                if (self.bound_opts['compare_crown_with_ibp'] or self.bound_opts.get(
+                        'compare_crown_with_ibp_intermediate', False)):
                     node.lower, node.upper = self.compare_with_IBP(node, node.lower, node.upper)
 
         # node.lower and node.upper (intermediate bounds) are computed in
@@ -1123,12 +1180,10 @@ class BoundedModule(nn.Module):
             # Assert no NaNs in reference bounds before using them
             assert not torch.isnan(ref_bounds[0]).any(), (
                 f'NaN detected in reference lower bound of layer {node.name}')
-            node.lower = (torch.max(ref_bounds[0], node.lower).detach()
-                          - node.lower.detach() + node.lower)
             assert not torch.isnan(ref_bounds[1]).any(), (
                 f'NaN detected in reference upper bound of layer {node.name}')
-            node.upper = (node.upper - (node.upper.detach()
-                          - torch.min(ref_bounds[1], node.upper).detach()))
+            node.lower, node.upper = _tighten_with_reference(
+                ref_bounds[0], ref_bounds[1], node.lower, node.upper)
             # Also update bounds in node.linear (if exist)
             if hasattr(node, 'linear'):
                 node.linear.lower = node.lower
@@ -1246,6 +1301,11 @@ class BoundedModule(nn.Module):
                 Search settings use `optimize_bound_args`, including
                 `iteration`, `lr_alpha`, and stopping criteria.
 
+                `CROWN-Optimized`, `alpha-CROWN`, and `forward-optimized`
+                requests use ordinary CROWN or forward bounds when no alpha
+                activation is enabled and beta/output-constraint optimization
+                is disabled.
+
             IBP (bool, optional): If `True`, use IBP to compute the bounds of
             intermediate nodes. It can be automatically set according to
             `method`.
@@ -1276,12 +1336,13 @@ class BoundedModule(nn.Module):
             inputs produce an equivalent input-space representation with fixed
             coordinates folded into the returned bias. Pure IBP,
             dynamic-forward, and forward-optimized do not support `return_A`.
-            For optimized backward methods, this default query is available
+            When backward optimization runs, this default query is available
             only for the primary output with respect to the primary input,
-            whose coefficients follow the selected best bounds. Explicit
-            optimized ``needed_A_dict`` queries may request other entries, but
-            only the primary output/input entry follows the per-element
-            best-bound selection.
+            whose coefficients follow the selected best bounds. Requests that
+            use the ordinary CROWN fallback follow ordinary CROWN query rules.
+            Explicit optimized ``needed_A_dict`` queries may request other
+            entries, but only the primary output/input entry follows the
+            per-element best-bound selection.
 
             return_generators (bool, optional): If `True`, return the linear
             functions `c + G e` of the dynamic-forward variables
@@ -1363,23 +1424,9 @@ class BoundedModule(nn.Module):
         # Several shortcuts.
         compute_optimized = False
         method = method.lower() if method is not None else method
+        requested_method = method
+        dynamic = self.dynamic
         default_A_query = return_A and needed_A_dict is None
-        if return_A:
-            if method is None or method == 'ibp':
-                raise NotImplementedError('return_A is not supported by IBP')
-            if method in ('dynamic-forward', 'dynamic-forward-optimized',
-                          'forward-optimized'):
-                raise NotImplementedError(
-                    f'return_A is not supported by {method}')
-            if method == 'forward' and needed_A_dict is not None:
-                raise ValueError(
-                    'needed_A_dict is supported by backward/CROWN modes only; '
-                    'forward return_A always returns the current bound target '
-                    'with respect to its perturbed model inputs')
-        if return_generators and method not in (
-                'dynamic-forward', 'dynamic-forward-optimized'):
-            raise NotImplementedError(
-                f'return_generators is given by dynamic-forward, not {method}')
         if method == 'ibp':
             # Pure IBP bounds.
             method, IBP = None, True
@@ -1389,34 +1436,32 @@ class BoundedModule(nn.Module):
             method = 'backward'
         elif method == 'forward':
             forward = True
-            self.dynamic = False
+            dynamic = False
         elif method == 'dynamic-forward':
             forward = True
-            self.dynamic = True
+            dynamic = True
         elif method == 'dynamic-forward-optimized':
             # Optimize with CROWN; initialize forward coefficients only if
             # the selected relaxation's generators are subsequently requested.
             forward = False
-            self.dynamic = False
+            dynamic = False
         elif method == 'forward+backward' or method == 'forward+crown':
             method, forward = 'backward', True
         elif method == 'dynamic-forward+backward' or method == 'dynamic-forward+crown':
-            self.dynamic = True
+            dynamic = True
             method, forward = 'backward', True
         elif method in ['crown-optimized', 'alpha-crown', 'forward-optimized']:
             # Lower and upper bounds need two separate rounds of optimization.
             if method == 'forward-optimized':
-                method = 'forward'
+                method, forward, dynamic = 'forward', True, False
             else:
                 method = 'backward'
             compute_optimized = True
 
-        if (return_A and method == 'backward'
-                and self.bound_opts['compare_crown_with_ibp']):
-            raise NotImplementedError(
-                'return_A is incompatible with compare_crown_with_ibp: the '
-                'elementwise tighter concrete bounds do not have one '
-                'corresponding affine representation')
+        self._validate_bound_options(
+            requested_method, method, return_A=return_A,
+            return_generators=return_generators, needed_A_dict=needed_A_dict)
+        self.dynamic = dynamic
         if reference_bounds is None:
             reference_bounds = {}
         if aux_reference_bounds is None:
@@ -1426,10 +1471,6 @@ class BoundedModule(nn.Module):
         # doing backward bound propagation starting from node x.
         self.backward_from = dict([(node, []) for node in self._modules])
 
-        if not bound_lower and not bound_upper:
-            raise ValueError(
-                'At least one of bound_lower and bound_upper in compute_bounds '
-                'should be True')
         A_dict = {} if return_A else None
 
         if x is not None:
@@ -1466,47 +1507,8 @@ class BoundedModule(nn.Module):
                 roots[i].check_bound_invariants(
                     roots[i].lower, roots[i].upper, context='input')
 
-        if forward:
-            self.init_forward(roots, dim_in)
-
-        for n in self.nodes():
-            # Inject update mask inside the activations
-            # update_mask: None or bool tensor([batch_size])
-            # If set to a tensor, only update the alpha and beta of selected
-            # element (with element=1).
-            n.alpha_beta_update_mask = update_mask
-
         final = (self.final_node() if final_node_name is None
                  else self[final_node_name])
-        if needed_generators_dict is None:
-            needed_generators_dict = (
-                {final.name: None} if return_generators else {})
-        # Record the target subgraph used by bound and verifier state queries.
-        self._update_bound_ancestors(final)
-        if return_generators:
-            ancestors = {n.name for n in self._ancestors_of(final)}
-            invalid = set(needed_generators_dict) - ancestors
-            if invalid:
-                raise ValueError(
-                    'Generator requests must name the current bound target '
-                    f'or its ancestors; invalid nodes: {sorted(invalid)}')
-        # The default query maps the current target to its reachable perturbed
-        # model inputs.
-        if return_A and needed_A_dict is None:
-            ancestors = self._ancestors_of(final)
-            input_names = [
-                root.name for root in roots
-                if (type(root) is BoundInput
-                    and root.perturbation is not None
-                    and root in ancestors)
-            ]
-            needed_A_dict = (
-                {final.name: input_names} if input_names else {})
-        # Internal bound routines always consume a mapping, even when no A
-        # coefficients were requested.
-        if needed_A_dict is None:
-            needed_A_dict = {}
-
         self.use_forward = forward
         self.batch_size = batch_size
         self.dim_in = dim_in
@@ -1522,6 +1524,18 @@ class BoundedModule(nn.Module):
         self.aux_reference_bounds = aux_reference_bounds
         self.final_node_name = final.name
         self.ibp_nodes = ibp_nodes
+
+        self._preflight_bound_graph(final, roots, method, compute_optimized)
+        needed_A_dict = self.needed_A_dict
+        if forward:
+            self.init_forward(roots, dim_in)
+
+        for n in self.nodes():
+            # Update masks select batch elements for alpha/beta optimization.
+            n.alpha_beta_update_mask = update_mask
+
+        if compute_optimized and not self.has_optimization_parameters():
+            compute_optimized = False
 
         if compute_optimized:
             kwargs = dict(x=x, C=C, method=method, interm_bounds=interm_bounds,
@@ -1706,11 +1720,17 @@ class BoundedModule(nn.Module):
         else:
             raise NotImplementedError
 
-    def _update_bound_ancestors(self, final):
-        """Add the current target's ancestors to the accumulated bound graph."""
+    def _update_bound_ancestors(self, final, ancestors=None):
+        """Add the current target's ancestors to the accumulated bound graph.
+
+        Args:
+            final: Current bound target.
+            ancestors: Precomputed target-local ancestors, or None to collect them.
+        """
         if final.name != self.last_bound_target_name:
             self.last_bound_target_name = final.name
-            self.bound_ancestors.update(self._ancestors_of(final))
+            self.bound_ancestors.update(
+                self._ancestors_of(final) if ancestors is None else ancestors)
         self.layers_requiring_bounds = self.get_layers_requiring_bounds()
 
     def init_infeasible_bounds_constraints(self, batchsize, device):
@@ -1724,6 +1744,7 @@ class BoundedModule(nn.Module):
         forward_general, forward_refinement, init_forward)
     from .dynamic_forward_bound import (
         forward_general_dynamic, forward_general_dynamic_optimized)
+    from .bound_request import _validate_bound_options, _preflight_bound_graph
     from .backward_bound import (
         backward_general, get_sparse_C,
         check_optimized_variable_sparsity, restore_sparse_bounds,
@@ -1735,7 +1756,7 @@ class BoundedModule(nn.Module):
         invprop_check_infeasible_bounds)
     from .optimized_bounds import (
         _get_optimized_bounds, init_alpha, update_best_beta,
-        opt_reuse, opt_no_reuse)
+        opt_reuse, opt_no_reuse, has_optimization_parameters)
     from .beta_crown import (
         beta_crown_backward_bound,
         reset_beta,

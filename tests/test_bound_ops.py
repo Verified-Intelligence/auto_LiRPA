@@ -1,4 +1,5 @@
 """Test classes for bound operators"""
+import pytest
 import torch
 from auto_LiRPA.bound_ops import *
 from auto_LiRPA.linear_bound import LinearBound
@@ -12,6 +13,21 @@ class Dummy:
         self.upper = upper if upper is not None else lower
         self.perturbed = perturbed
         self.output_shape = lower.shape
+
+
+@pytest.mark.parametrize('dtype', [
+    torch.int32, torch.int64, torch.float32, torch.float64])
+def test_division_preserves_numeric_semantics(dtype):
+    """Integer quotients truncate toward zero; floating quotients retain fractions."""
+    node = BoundDiv(inputs=[Bound(), Bound()])
+    numerator = torch.tensor([5, -5, 5, -5], dtype=dtype)
+    denominator = torch.tensor([2, 2, -2, -2], dtype=dtype)
+
+    result = node.forward(numerator, denominator)
+
+    expected = ([2.5, -2.5, -2.5, 2.5] if dtype.is_floating_point
+                else [2, -2, -2, 2])
+    torch.testing.assert_close(result, torch.tensor(expected, dtype=dtype))
 
 
 def test_where_backward_preserves_coefficient_dtype():

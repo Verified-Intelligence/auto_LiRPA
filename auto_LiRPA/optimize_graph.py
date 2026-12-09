@@ -76,18 +76,26 @@ def merge_sec(model: 'BoundedModule'):
 def div_to_mul(model: 'BoundedModule'):
     nodes = list(model.nodes())
     for node in nodes:
-        if type(node) == BoundDiv:
+        # Reciprocal multiplication implements floating-point division;
+        # integer Div retains its truncating arithmetic.
+        if type(node) == BoundDiv and model.get_output_dtype(node).is_floating_point:
             logger.debug('Replacing BoundDiv node: %s', node)
-            node_reciprocal = BoundReciprocal(inputs=[node.inputs[1]])
+            reciprocal = (BoundReciprocal if node.from_complex_node
+                          else model.bound_class(BoundReciprocal))
+            node_reciprocal = reciprocal(inputs=[node.inputs[1]])
             node_reciprocal.name = f'{node.name}/reciprocal'
             # Properties of the reciprocal node only depend on inputs[1], i.e.
             # the node of denominator. They can be different from those of
             # the original BoundDiv node, due to possible broadcasting and
             # perturbed/unperturbed switching in multiplication.
             _copy_node_properties(node_reciprocal, node.inputs[1])
+            # The replacement belongs to the division's decomposition, even
+            # when the denominator is produced by a different decomposition.
+            node_reciprocal.from_complex_node = node.from_complex_node
             model.add_nodes([node_reciprocal])
-            node_mul = BoundMul(inputs=[node.inputs[0], node_reciprocal],
-                                options=model.bound_opts)
+            mul = BoundMul if node.from_complex_node else model.bound_class(BoundMul)
+            node_mul = mul(inputs=[node.inputs[0], node_reciprocal],
+                           options=model.bound_opts)
             node_mul.name = f'{node.name}/mul'
             _copy_node_properties(node_mul, node)
             model.add_nodes([node_mul])
@@ -137,11 +145,60 @@ def merge_identical_act(model: 'BoundedModule'):
                         merged[j] = True
 
 
+def _fuse_leaky_max(model: 'BoundedModule', node):
+    """Fuse max(x, a*x) and return whether the node was replaced.
+
+    A zero-dimensional literal 0 < a < 1 becomes LeakyReLU's negative slope.
+    Both branches share the same FP32 or FP64 input node. Matching preserves
+    shape and dtype, and other consumers keep their original inputs. At zero,
+    concrete gradients follow LeakyReLU's subgradient convention.
+    """
+    for i, preactivation in enumerate(node.inputs):
+        scaled = node.inputs[1-i]
+        if type(scaled) is not BoundMul:
+            continue
+        if scaled.inputs[0] is preactivation:
+            coefficient = scaled.inputs[1]
+        elif scaled.inputs[1] is preactivation:
+            coefficient = scaled.inputs[0]
+        else:
+            continue
+        # Literals own fixed coefficients; model inputs and parameters stay live.
+        if type(coefficient) is not BoundConstant:
+            continue
+        value = model.get_forward_value(coefficient)
+        # A tensor with dimensions can promote the dtype of a later input.
+        if value.ndim != 0:
+            continue
+        slope = value.item()
+        if not 0 < slope < 1:
+            continue
+        input_value = model.get_forward_value(preactivation)
+        scaled_value = model.get_forward_value(scaled)
+        output = model.get_forward_value(node)
+        if (input_value.dtype not in (torch.float32, torch.float64)
+                or output.shape != input_value.shape
+                or output.dtype != input_value.dtype
+                or scaled_value.dtype != input_value.dtype):
+            continue
+        leaky_relu = BoundLeakyRelu(
+            attr={'alpha': slope}, inputs=[preactivation],
+            options=model.bound_opts)
+        leaky_relu.name = f'{node.name}/leaky_relu'
+        _copy_node_properties(leaky_relu, node)
+        model.add_nodes([leaky_relu])
+        model.replace_node(node, leaky_relu)
+        return True
+    return False
+
+
 def minmax_to_relu(model: 'BoundedModule'):
-    """Replace BoundMinMax with BoundRelu if one of its inputs is constant"""
+    """Rewrite constant-sided min/max and shared-input leaky maxima as ReLUs."""
     nodes = list(model.nodes())
     for node in nodes:
         if type(node) == BoundMax:
+            if _fuse_leaky_max(model, node):
+                continue
             for i, input_node in enumerate(node.inputs):
                 if not input_node.perturbed:
                     logger.debug('Replacing BoundMax node %s', node)

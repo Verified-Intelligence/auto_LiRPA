@@ -17,10 +17,10 @@
 """ Activation operators or other unary nonlinear operators, not including
 those placed in separate files."""
 import torch
+from torch import Tensor
 from torch.nn import Module
 from .base import *
 from .activation_base import BoundActivation, BoundOptimizableActivation
-from .clampmult import multiply_by_A_signs
 
 torch._C._jit_set_profiling_executor(False)
 torch._C._jit_set_profiling_mode(False)
@@ -213,7 +213,9 @@ class BoundSqr(BoundOptimizableActivation):
 
     def interval_propagate(self, *v):
         h_L, h_U = v[0].lower, v[0].upper
-        lower = ((h_U < 0) * (h_U ** 2) + (h_L > 0) * (h_L ** 2))
+        # Select instead of multiplying an infinite endpoint by a zero mask.
+        zero = torch.zeros_like(h_L)
+        lower = torch.where(h_U < 0, h_U ** 2, torch.where(h_L > 0, h_L ** 2, zero))
         upper = torch.max(h_L ** 2, h_U ** 2)
         return Interval(lower, upper)
 
@@ -225,203 +227,6 @@ class SqrGrad(Module):
     def forward(self, grad_last, preact):
         # (x^2)' = 2*x
         return grad_last * 2 * preact.unsqueeze(1)
-
-
-class BoundHardTanh(BoundActivation):
-
-    def __init__(self, attr=None, inputs=None, output_index=0, options=None):
-        super().__init__(attr, inputs, output_index, options)
-        self.splittable = True
-        self.activation_name = "HardTanh"
-        self.patch_size = {}
-        self.hardtanh_options = options.get('hardtanh', 'same-slope')
-
-    def forward(self, x, min_val, max_val):
-        return F.hardtanh(x, min_val, max_val)
-
-    def bound_backward(self, last_lA, last_uA, x, min_val, max_val, start_node=None,
-                       unstable_idx=None, reduce_bias=True, **kwargs):
-        if self.is_input_perturbed(1) or self.is_input_perturbed(
-                2):  # Checking if min_value and max_value are not perturbed
-            raise NotImplementedError(
-                    f'{self.activation_name} is unsupported with perturbed min_val and max_val')
-
-        self.bound_relax(x, min_val, max_val, init=True)
-
-        def _bound_oneside(last_A, sign=-1):
-            if last_A is None:
-                return None, 0
-            if sign == -1:
-                w_pos, b_pos, w_neg, b_neg = (
-                    self.lw.unsqueeze(0), self.lb.unsqueeze(0),
-                    self.uw.unsqueeze(0), self.ub.unsqueeze(0))
-            else:
-                w_pos, b_pos, w_neg, b_neg = (
-                    self.uw.unsqueeze(0), self.ub.unsqueeze(0),
-                    self.lw.unsqueeze(0), self.lb.unsqueeze(0))
-            w_pos = maybe_unfold_patches(w_pos, last_A)
-            w_neg = maybe_unfold_patches(w_neg, last_A)
-            b_pos = maybe_unfold_patches(b_pos, last_A)
-            b_neg = maybe_unfold_patches(b_neg, last_A)
-
-            # Shapes of w_pos, w_neg, b_pos, b_neg
-            # For toy.py - Final Shape - torch.Size([1, 1, 2]) torch.Size([1, 1, 2]) torch.Size([1, 1, 2]) torch.Size([1, 1, 2])
-            # For simple_verification.py - Final Shape -  torch.Size([1, 2, 16, 14, 14]) torch.Size([1, 2, 16, 14, 14]) torch.Size([1, 2, 16, 14, 14]) torch.Size([1, 2, 16, 14, 14])
-
-            # For all tensors having batch as the first dimension (batch,.....)
-            _A, _bias = multiply_by_A_signs(
-                last_A, w_pos, w_neg, b_pos, b_neg,
-                patches_padding_pos_masked=self.get_bound_opt(
-                    'clampmult_patches_padding_pos_masked', False))
-
-            return _A, _bias
-
-        lA, lbias = _bound_oneside(last_lA, sign=-1)
-        uA, ubias = _bound_oneside(last_uA, sign=+1)
-
-        return [(lA, uA), (None, None), (None, None)], lbias, ubias
-
-    def bound_relax(self, x, min_val, max_val, init=False, dim_opt=None):
-        self.require_finite_relaxation_bounds(x.lower, x.upper, operator='hardtanh')
-        epsilon = 1e-8
-        preact_lb = x.lower.clamp(max=max_val.forward_value)
-        preact_ub = torch.max(
-            x.upper.clamp(min=min_val.forward_value), preact_lb + epsilon)
-
-        min_val = min_val.forward_value
-        max_val = max_val.forward_value
-
-        uw = torch.zeros_like(preact_ub)
-        ub = torch.zeros_like(preact_ub)
-        lw = torch.zeros_like(preact_lb)
-        lb = torch.zeros_like(preact_lb)
-
-        # Case 1:
-        # When upper bound is smaller than min value,
-        # the activated value will always be min value,
-        # so the upper bound and lower bound are both
-        # min value.
-        case1 = (preact_ub <= min_val).to(preact_ub.dtype)
-
-        # Computing intermediate values only once for Case 1
-        value = case1 * min_val
-        ub += value
-        lb += value
-
-        # Case 2:
-        # When lower bound is larger than max value,
-        # the activated value will always be max value,
-        # so the upper bound and lower bound are both
-        # max value.
-        case2 = (preact_lb >= max_val).to(preact_ub.dtype)
-
-        # Computing intermediate values only once for Case 2
-        value = case2 * max_val
-        ub += value
-        lb += value
-
-        # Case 3:
-        # In this case, the activated output for x is always x
-        # so the bias is always zero and slope will also always
-        # be one.
-        case3 = ((preact_lb >= min_val) & (preact_ub <= max_val)).to(preact_ub.dtype)
-        uw += case3
-        lw += case3
-
-        # Case 4:
-        # Upper bound is larger than max val and lower bound is
-        # smaller than min val, in this case, we will use two
-        # line to bound, the upper bound will pass through points
-        # (max_val, max_val) and (lb_r, min_val) and the lower
-        # bound will pass through (min_val, min_val) and (ub_r, max_val).
-        # So, the slope d of the upper line is (max_val - min_val)/(max_val - lb_r)
-        # and the intercept of the upper line is max_val - d * max_val
-        # Similarly, the slope d of the lower line is (max_val - min_val)/(ub_r - min_val)
-        # and the intercept of the lower line is min_val - d * min_val.
-
-        # Computing intermediate values only once for Case 4
-        diff = max_val - min_val
-        val1 = max_val - preact_lb + epsilon
-
-        case4 = ((preact_lb < min_val) & (preact_ub > max_val)).to(preact_ub.dtype)
-        uw += case4 * diff / val1
-        lw += case4 * diff / (preact_ub - min_val + epsilon)
-        ub = case4 * (max_val - diff / val1 * max_val)
-        lb = case4 * (min_val - diff / (preact_ub - min_val + epsilon) * min_val)
-
-        # Computing intermediate values only once ( Case 5 & 6 )
-        denom = preact_ub - preact_lb + epsilon
-
-        # Case 5:
-        # Lower bound is smaller than the min val and the upper bound
-        # is larger than or equal to the min val and smaller or
-        # equal to max val. In this case, we use a single line that
-        # pass through (lb_r, min_val) and (ub_r, ub_r) as the upper
-        # bound. And for lower bound, we use a line with the same slope
-        # as the upper bound and passes through (min_val, min_val) as
-        # lower bound.
-        # So, the slope d of the upper bound is (ub_r - min_val)/(ub_r - lb_r)
-        # and the intercept of the upper bound is ub_r - d * ub_r.
-        # The slope d of the lower bound is same as upper bound and the
-        # intercept of the lower bound is min_val - d * min_val
-
-        # Computing intermediate values only once for Case 5
-        val1 = preact_ub - min_val
-        case5 = ((preact_lb < min_val) & (min_val <= preact_ub) & (preact_ub <= max_val)).to(preact_ub.dtype)
-        uw += case5 * val1 / denom
-        ub += case5 * (preact_ub - val1 / denom * preact_ub)
-
-        if self.hardtanh_options == "same-slope":
-            lw += case5 * val1 / denom
-            lb += case5 * (min_val - val1 / denom * min_val)
-
-        elif self.hardtanh_options == "adaptive":
-            cond = (uw > 0.5).to(uw)
-            lw += case5 * cond
-            lb += case5 * min_val * (1 - cond)
-
-        # Case 6:
-        # Upper bound is larger than the max val and the lower bound
-        # is larger than or equal to the min val and smaller or
-        # equal to max val. In this case, we use a single line that
-        # pass through (ub_r, max_val) and (lb_r, lb_r) as the lower
-        # bound. And for upper bound, we use a line with the same slope
-        # as lower bound which passes through (max_val, max_val) as the
-        # upper bound.
-        # So, the slope d of the lower bound is (max_val - lb_r)/(ub_r - lb_r).
-        # And the intercept of the lower bound is lb_r - d * lb_r.
-        # The slope d of the upper bound is (max_val - lb_r)/(ub_r - lb_r),
-        # and the intercept of the upper bound is max_val - d * max_val.
-
-        # Computing intermediate values only once for Case 6
-        val1 = max_val - preact_lb
-        case6 = ((min_val <= preact_lb) & (preact_lb <= max_val) & (preact_ub > max_val)).to(preact_ub.dtype)
-        lw += case6 * val1 / denom
-        lb += case6 * (preact_lb - val1 / denom * preact_lb)
-
-        if self.hardtanh_options == "same-slope":
-            uw += case6 * val1 / denom
-            ub += case6 * (max_val - val1 / denom * max_val)
-
-        elif self.hardtanh_options == "adaptive":
-            cond = (lw > 0.5).to(lw)
-            uw += case6 * cond
-            ub += (case6 * max_val) * (1 - cond)
-
-        self.uw = uw
-        self.lw = lw
-        self.ub = ub
-        self.lb = lb
-
-    def interval_propagate(self, *v):
-        h_L, h_U = v[0].lower, v[0].upper
-        min_val = v[1].lower
-        max_val = v[2].lower
-        assert not self.is_input_perturbed(1)
-        assert not self.is_input_perturbed(2)
-        return Interval(
-            self.forward(h_L, min_val, max_val),
-            self.forward(h_U, min_val, max_val))
 
 
 class BoundFloor(BoundActivation):

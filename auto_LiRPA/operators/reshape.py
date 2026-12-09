@@ -66,6 +66,9 @@ def _preprocess_patch_for_reshape(A, output_shape):
 class BoundReshape(Bound):
     def __init__(self, attr=None, inputs=None, output_index=0, options=None):
         super().__init__(attr, inputs, output_index, options)
+        # Only rearranges or repeats values, so its bounds are its input's
+        # bounds rearranged; reuse them instead of a separate CROWN pass.
+        self.ibp_intermediate = True
         # It can be set to `view`, so that `view` instead of `reshape` will be used.
         self.option = options.get('reshape', 'reshape')
 
@@ -135,6 +138,9 @@ class BoundReshape(Bound):
 class BoundUnsqueeze(Bound):
     def __init__(self, attr=None, inputs=None, output_index=0, options=None):
         super().__init__(attr, inputs, output_index, options)
+        # Only rearranges or repeats values, so its bounds are its input's
+        # bounds rearranged; reuse them instead of a separate CROWN pass.
+        self.ibp_intermediate = True
         self.use_default_ibp = True
         if 'axes' in attr:
             self.axes = attr['axes']
@@ -219,6 +225,9 @@ class UnsqueezeGrad(Module):
 class BoundExpand(Bound):
     def __init__(self, attr=None, inputs=None, output_index=0, options=None):
         super().__init__(attr, inputs, output_index, options)
+        # Only rearranges or repeats values, so its bounds are its input's
+        # bounds rearranged; reuse them instead of a separate CROWN pass.
+        self.ibp_intermediate = True
         self.use_default_ibp = True
 
     def forward(self, x, y):
@@ -283,6 +292,9 @@ class ExpandGrad(Module):
 class BoundSqueeze(Bound):
     def __init__(self, attr=None, inputs=None, output_index=0, options=None):
         super().__init__(attr, inputs, output_index, options)
+        # Only rearranges or repeats values, so its bounds are its input's
+        # bounds rearranged; reuse them instead of a separate CROWN pass.
+        self.ibp_intermediate = True
         self.use_default_ibp = True
         if 'axes' in attr:
             self.axes = attr['axes']
@@ -339,6 +351,9 @@ class BoundSqueeze(Bound):
 class BoundFlatten(Bound):
     def __init__(self, attr=None, inputs=None, output_index=0, options=None):
         super().__init__(attr, inputs, output_index, options)
+        # Only rearranges or repeats values, so its bounds are its input's
+        # bounds rearranged; reuse them instead of a separate CROWN pass.
+        self.ibp_intermediate = True
         self.use_default_ibp = True
         self.axis = attr['axis']
 

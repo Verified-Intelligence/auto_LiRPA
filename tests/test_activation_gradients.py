@@ -5,6 +5,7 @@ import torch.nn as nn
 
 from auto_LiRPA import BoundedModule, BoundedTensor
 from auto_LiRPA.jacobian import JacobianOP
+from auto_LiRPA.linear_bound import LinearBound
 from auto_LiRPA.operators.base import OperatorCapabilityError
 from auto_LiRPA.operators.s_shaped import (
     BoundSigmoidGrad, BoundTanhGrad, SigmoidGradOp, TanhGradOp,
@@ -42,6 +43,19 @@ class NegatedGradientModel(nn.Module):
 
     def forward(self, x):
         return -self.gradient(x)
+
+
+class TiltedGradientModel(nn.Module):
+    """Tilt each gradient by a linear term and return both output signs."""
+
+    def __init__(self, gradient, linear_coeffs):
+        super().__init__()
+        self.gradient = gradient
+        self.register_buffer('linear_coeffs', linear_coeffs)
+
+    def forward(self, x):
+        value = self.gradient(x) + self.linear_coeffs * x
+        return torch.cat((value, -value), dim=1)
 
 
 def _tanh_gradient(x):
@@ -111,6 +125,21 @@ ACTIVATIONS = (
 )
 
 
+@pytest.fixture(params=(
+    pytest.param((
+        BoundTanhGrad, TanhGradOp.apply,
+        ((0.291644018195216, 499.0750719966653),
+         (0.25877195167436084, 495.66558264917336))), id='tanh'),
+    pytest.param((
+        BoundSigmoidGrad, SigmoidGradOp.apply,
+        ((0.4298720964242801, 58.48134198714478),
+         (1.22440134671744, 413.64038253919693))), id='sigmoid'),
+))
+def bell_gradient_case(request):
+    """Return the operator, exported gradient, and two in-table crossing boxes."""
+    return request.param
+
+
 @pytest.mark.parametrize('activation,gradient', ACTIVATIONS)
 @pytest.mark.parametrize('method', ('CROWN', 'forward'))
 @pytest.mark.parametrize('dtype', (torch.float32, torch.float64))
@@ -163,15 +192,13 @@ def test_mixed_dtype_activation_jacobians_are_node_owned():
 @pytest.mark.parametrize(
     'gradient,exact_gradient,lower_value,upper_value',
     (
-        # The upper bound is just above -0.6585026, Tanh's negative
-        # inflection point, and lookup selects the preceding 0.01 grid point,
-        # which was zero-initialized before the fix.
+        # The upper endpoint is inside the central region; lookup selects the
+        # grid cell immediately below Tanh's negative inflection point.
         pytest.param(
             TanhGradOp.apply, _tanh_gradient,
             -0.744972619858304, -0.6558182477951053,
             id='tanh-negative-inflection'),
-        # The same boundary case for Sigmoid, whose negative inflection point
-        # is -1.3169614.
+        # Sigmoid's negative inflection point has the same lookup boundary.
         pytest.param(
             SigmoidGradOp.apply, _sigmoid_gradient,
             -1.403, -1.314, id='sigmoid-negative-inflection'),
@@ -246,6 +273,73 @@ def test_gradient_relaxation_regions_form_a_partition(operator_cls):
     assert torch.all(regions.flatten(1).any(dim=1))
     at_inflection = (lower == upper) & (lower.abs() == inflection)
     assert torch.all(regions[0, at_inflection])
+
+
+@pytest.mark.parametrize('dtype', (torch.float32, torch.float64))
+def test_bell_gradient_upper_lines_cover_interval(bell_gradient_case, dtype):
+    """Upper lines cover endpoints and interior points in both crossing directions."""
+    operator_cls, gradient, boxes = bell_gradient_case
+    node = operator_cls()
+    inflection = node.inflection_point
+    # Regression boxes, an ordinary crossing, the central region, a convex
+    # tail, and degenerate/nearby intervals at the curvature boundary and zero.
+    positive_boxes = (*boxes, (-0.5 * inflection, 2 * inflection),
+                      (-0.5 * inflection, 0.5 * inflection),
+                      (2 * inflection, 3 * inflection),
+                      (inflection, inflection),
+                      (inflection - 1e-4, inflection + 1e-4), (0., 0.),
+                      (0.25, 500.))
+    endpoints = torch.tensor(positive_boxes, dtype=dtype)
+    lower, upper = endpoints[:, 0], endpoints[:, 1]
+    lower, upper = torch.stack((lower, -upper)), torch.stack((upper, -lower))
+    node.bound_relax(LinearBound(lower=lower, upper=upper), init=True)
+
+    fraction = torch.linspace(0., 1., 257, dtype=dtype).view(-1, 1, 1)
+    samples = (1 - fraction) * lower + fraction * upper
+    # Include curvature boundaries and the peak when they lie in each box.
+    critical = lower.new_tensor([-inflection, 0., inflection]).view(-1, 1, 1)
+    critical = torch.clamp(critical, min=lower, max=upper)
+    samples = torch.cat((samples, critical))
+    line = node.uw * samples + node.ub
+    tolerance = 2e-6 if dtype == torch.float32 else 1e-12
+    assert torch.isfinite(node.uw).all()
+    assert torch.isfinite(node.ub).all()
+    assert torch.all(line >= gradient(samples) - tolerance)
+
+
+@pytest.mark.parametrize('method', ('IBP', 'forward', 'CROWN'))
+@pytest.mark.parametrize('dtype', (torch.float32, torch.float64))
+def test_tilted_bell_gradient_bounds_and_reused_inputs(
+        bell_gradient_case, method, dtype):
+    """Composed bounds contain exact ranges with positive and negative upstream A."""
+    _, gradient, boxes = bell_gradient_case
+    endpoints = torch.tensor(boxes, dtype=dtype)
+    positive_lower, positive_upper = endpoints[:, 0], endpoints[:, 1]
+    lower = torch.cat((positive_lower, -positive_upper)).unsqueeze(0)
+    upper = torch.cat((positive_upper, -positive_lower)).unsqueeze(0)
+    linear_coeffs = lower.new_tensor([[1., 1., -1., -1.]])
+    model = TiltedGradientModel(gradient, linear_coeffs)
+    center = (lower + upper) / 2
+    bounded_model = BoundedModule(model, center, device='cpu')
+    bounded_input = BoundedTensor(
+        center, PerturbationLpNorm(x_L=lower, x_U=upper))
+
+    # The derivatives of both bell functions have magnitude below one, so
+    # adding +/-x fixes monotonicity and gives exact endpoint extrema.
+    value_l = gradient(lower) + linear_coeffs * lower
+    value_u = gradient(upper) + linear_coeffs * upper
+    exact_min = torch.minimum(value_l, value_u)
+    exact_max = torch.maximum(value_l, value_u)
+    exact_lower = torch.cat((exact_min, -exact_max), dim=1)
+    exact_upper = torch.cat((exact_max, -exact_min), dim=1)
+    tolerance = 1e-4 if dtype == torch.float32 else 1e-10
+    for query_input in ((bounded_input,), None):
+        actual_lower, actual_upper = bounded_model.compute_bounds(
+            x=query_input, method=method)
+        assert torch.isfinite(actual_lower).all()
+        assert torch.isfinite(actual_upper).all()
+        assert torch.all(actual_lower <= exact_lower + tolerance)
+        assert torch.all(actual_upper >= exact_upper - tolerance)
 
 
 @pytest.mark.parametrize(

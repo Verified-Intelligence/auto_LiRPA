@@ -22,6 +22,7 @@ from tqdm import tqdm
 from .patches import Patches
 from .utils import *
 from .bound_ops import *
+from .bound_request import _validate_network_alpha
 import warnings
 
 from typing import TYPE_CHECKING, List
@@ -159,7 +160,15 @@ def backward_general(
     processed, including the roots. Batched-CROWN and output-constraint
     dispatches do not invoke it. The callback must not modify the coefficients,
     which retain their autograd history.
+
+    The relaxation policy covers a complete CROWN traversal and root concretization.
+    INVPROP prepares its initial affine forms separately. Beta-CROWN and cuts
+    add their own bias terms outside the policy callbacks.
     """
+    policy = self.relaxation_policy
+    if need_A_only and policy is not None:
+        raise NotImplementedError('need_A_only requires native backward propagation.')
+
     use_beta_crown = self.bound_opts['optimize_bound_args']['enable_beta_crown']
     tighten_input_bounds = (
         self.bound_opts['optimize_bound_args']['tighten_input_bounds']
@@ -220,6 +229,7 @@ def backward_general(
 
     degree_out = get_degrees(start_backpropagation_at_node)
     C, batch_size, output_dim, output_shape = self._preprocess_C(C, bound_node)
+    pass_ = policy.begin_backward(self, degree_out, batch_size) if policy is not None else None
 
     if initial_As is None:
         start_backpropagation_at_node.lA = C if bound_lower else None
@@ -277,7 +287,8 @@ def backward_general(
             if not l.perturbed:
                 if l.forward_value is None:
                     self.get_forward_value(l)
-                lb, ub = add_constant_node(lb, ub, l)
+                lb, ub = (pass_.constant_node(lb, ub, l) if pass_ is not None
+                          else add_constant_node(lb, ub, l))
                 continue
 
             if l.zero_uA_mtx and l.zero_lA_mtx:
@@ -306,10 +317,15 @@ def backward_general(
                 if (not input_node.perturbed
                         and input_node.forward_value is None):
                     self.get_forward_value(input_node)
-            A, lower_b, upper_b = l.bound_backward(
-                lA, uA, *l.inputs,
-                start_node=bound_node, unstable_idx=unstable_idx,
-                start_shape=start_shape)
+            if pass_ is not None:
+                A, lower_b, upper_b = pass_.bound_backward(
+                    l, lA, uA, start_node=bound_node,
+                    unstable_idx=unstable_idx, start_shape=start_shape)
+            else:
+                A, lower_b, upper_b = l.bound_backward(
+                    lA, uA, *l.inputs,
+                    start_node=bound_node, unstable_idx=unstable_idx,
+                    start_shape=start_shape)
 
             # After propagation through this node, we delete its lA, uA variables.
             if bound_node.name != self.final_name:
@@ -321,8 +337,11 @@ def backward_general(
                     print(l, time_elapsed)
             if lb.ndim > 0 and type(lower_b) == Tensor and self.conv_mode == 'patches':
                 lb, ub, lower_b, upper_b = check_patch_biases(lb, ub, lower_b, upper_b)
-            lb = lb + lower_b
-            ub = ub + upper_b
+            if pass_ is not None:
+                lb, ub = pass_.add_bias(lb, ub, lower_b, upper_b)
+            else:
+                lb = lb + lower_b
+                ub = ub + upper_b
             if self.return_A and self.needed_A_dict and bound_node.name in self.needed_A_dict:
                 # FIXME remove [0][0] and [0][1]?
                 if len(self.needed_A_dict[bound_node.name]) == 0 or l.name in self.needed_A_dict[bound_node.name]:
@@ -359,6 +378,8 @@ def backward_general(
         lb = lb.transpose(0, 1)
     if ub.ndim >= 2:
         ub = ub.transpose(0, 1)
+    if pass_ is not None:
+        lb, ub = pass_.before_concretize(lb, ub, batch_size, output_dim)
 
     # TODO merge into `concretize`
     if (self.cut_used and getattr(self, 'cut_module', None) is not None
@@ -384,6 +405,8 @@ def backward_general(
             bound_node, A_record, self.A_dict, roots,
             self.needed_A_dict[bound_node.name],
             lb=lb, ub=ub, unstable_idx=unstable_idx)
+    if pass_ is not None:
+        lb, ub = pass_.finish(bound_node, C, lb, ub)
     for root in self.roots():
         # These are saved for `save_root_A`. We do not need them afterwards.
         root.lb = root.ub = None
@@ -915,8 +938,7 @@ def get_alpha_crown_start_nodes(
 
     if share_alphas == 'network':
         # A single parameter bank; every start node broadcasts the same alpha.
-        if type(node) is not BoundRelu:
-            raise NotImplementedError('Network-wide alpha sharing supports ReLU only.')
+        _validate_network_alpha((node,))
         return ([(node.SHARED_ALPHA_KEY, 1, None, True)]
                 if self.backward_from[node.name] else [])
 

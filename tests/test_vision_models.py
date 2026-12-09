@@ -25,17 +25,15 @@ class cnn_4layer_test(nn.Module):
         return x
 
 class TestVisionModels(TestCase):
-    def __init__(self, methodName='runTest', ref_name='vision_test_data', model=cnn_4layer_test(), generate=False, device=DEFAULT_DEVICE, dtype=DEFAULT_DTYPE):
-        super().__init__(methodName, seed=1234, ref_name=ref_name,
+    def __init__(self, methodName='runTest', generate=False,
+                 device=DEFAULT_DEVICE, dtype=DEFAULT_DTYPE):
+        super().__init__(methodName, seed=1234, ref_name='vision_test_data',
                          generate=generate, device=device, dtype=dtype)
         self.result = {}
-        self.model = model.to(device=self.default_device,
-                              dtype=self.default_dtype)
 
     def setUp(self):
         super().setUp()
         if self.reference:
-            self.reference = _to(self.reference, self.default_device)
             self.reference = _to(self.reference, self.default_device)
         if self.generate:
             # state_dict from an existing reference is needed 
@@ -70,11 +68,10 @@ class TestVisionModels(TestCase):
                 assert ((ub - self.reference[ub_name]).pow(2).sum() < 1.3e-9), (ub - self.reference[ub_name]).pow(2).sum()
 
 
-    def test_bounds(self, bound_opts=None, optimize = True):
-        if bound_opts is None:
-            bound_opts = {'activation_bound_option': 'same-slope'}
+    def test_bounds(self):
         np.random.seed(123)  # FIXME inconsistent seeds
-        model_ori = self.model.eval()
+        model_ori = cnn_4layer_test().to(
+            device=self.default_device, dtype=self.default_dtype).eval()
         model_ori.load_state_dict(self.reference['model'])
         dummy_input = self.reference['data'].to(dtype=self.default_dtype, device=self.default_device)
         inputs = (dummy_input,)
@@ -86,7 +83,9 @@ class TestVisionModels(TestCase):
 
         assert torch.allclose(model_ori(dummy_input), model(dummy_input), 1e-4, 1e-6)
 
-        model_same_slope = BoundedModule(model_ori, inputs, device=self.default_device, bound_opts=bound_opts)
+        model_same_slope = BoundedModule(
+            model_ori, inputs, device=self.default_device,
+            bound_opts={'same_slope': True})
         model_same_slope.set_bound_opts({'optimize_bound_args': {'lr_alpha': 0.1}})
 
         # Linf
@@ -102,11 +101,10 @@ class TestVisionModels(TestCase):
                     ub_name='l_inf_CROWN_ub')  # CROWN
         self.verify_bounds(model_same_slope, x, IBP=False, method='backward', forward_ret=forward_ret, lb_name='l_inf_CROWN-same-slope_lb',
                     ub_name='l_inf_CROWN-same-slope_ub') # CROWN-same-slope
-        if optimize:
-            self.verify_bounds(model, x, IBP=False, method='CROWN-Optimized', forward_ret=forward_ret, lb_name='l_inf_CROWN-Optimized_lb',
-                        ub_name='l_inf_CROWN-Optimized_ub') # CROWN-Optimized
-            self.verify_bounds(model_same_slope, x, IBP=False, method='CROWN-Optimized', forward_ret=forward_ret, lb_name='l_inf_CROWN-Optimized-same-slope_lb',
-                        ub_name='l_inf_CROWN-Optimized-same-slope_ub')  # Crown-Optimized-same-slope
+        self.verify_bounds(model, x, IBP=False, method='CROWN-Optimized', forward_ret=forward_ret, lb_name='l_inf_CROWN-Optimized_lb',
+                    ub_name='l_inf_CROWN-Optimized_ub') # CROWN-Optimized
+        self.verify_bounds(model_same_slope, x, IBP=False, method='CROWN-Optimized', forward_ret=forward_ret, lb_name='l_inf_CROWN-Optimized-same-slope_lb',
+                    ub_name='l_inf_CROWN-Optimized-same-slope_ub')  # Crown-Optimized-same-slope
 
 
         # L2
@@ -122,11 +120,10 @@ class TestVisionModels(TestCase):
                     ub_name='l_2_CROWN_ub')  # CROWN
         self.verify_bounds(model_same_slope, x, IBP=False, method='backward', forward_ret=forward_ret, lb_name='l_2_CROWN-same-slope_lb',
                     ub_name='l_2_CROWN-same-slope_ub') # CROWN-same-slope
-        if optimize:
-            self.verify_bounds(model, x, IBP=False, method='CROWN-Optimized', forward_ret=forward_ret, lb_name='l_2_CROWN-Optimized_lb',
-                        ub_name='l_2_CROWN-Optimized_ub') # CROWN-Optimized
-            self.verify_bounds(model_same_slope, x, IBP=False, method='CROWN-Optimized', forward_ret=forward_ret, lb_name='l_2_CROWN-Optimized-same-slope_lb',
-                        ub_name='l_2_CROWN-Optimized-same-slope_ub')  # Crown-Optimized-same-slope
+        self.verify_bounds(model, x, IBP=False, method='CROWN-Optimized', forward_ret=forward_ret, lb_name='l_2_CROWN-Optimized_lb',
+                    ub_name='l_2_CROWN-Optimized_ub') # CROWN-Optimized
+        self.verify_bounds(model_same_slope, x, IBP=False, method='CROWN-Optimized', forward_ret=forward_ret, lb_name='l_2_CROWN-Optimized-same-slope_lb',
+                    ub_name='l_2_CROWN-Optimized-same-slope_ub')  # Crown-Optimized-same-slope
 
         if self.generate:
             self.result['data'] = self.reference['data']

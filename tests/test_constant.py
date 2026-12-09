@@ -68,6 +68,35 @@ class TestConstant(TestCase):
         self.rtol = 5e-4
         self.check()
 
+class ScalarZerosLikeModel(nn.Module):
+    """zeros_like of a 0-d buffer exports as Shape -> ConstantOfShape([])."""
+
+    def __init__(self):
+        super().__init__()
+        self.register_buffer('b', torch.tensor(2.0))
+
+    def forward(self, x):
+        return ((x * x).sum(-1) - torch.zeros_like(self.b)).unsqueeze(-1)
+
+
+def test_constant_of_shape_scalar_has_no_batch_dim():
+    """A 0-d ConstantOfShape output cannot carry batch_dim 0.
+
+    With batch_dim 0 the subtraction's backward reduced over a dimension that does
+    not exist (IndexError); hs065 crashed this way on its Kahan-compensation terms.
+    """
+    x_L = torch.tensor([[-1.0, 0.5]])
+    x_U = torch.tensor([[1.0, 2.0]])
+    model = BoundedModule(ScalarZerosLikeModel(), (x_L + x_U) / 2)
+    x = BoundedTensor((x_L + x_U) / 2, PerturbationLpNorm(x_L=x_L, x_U=x_U))
+    lb, ub = model.compute_bounds(x=(x,), method='CROWN')
+    assert torch.isfinite(lb).all() and torch.isfinite(ub).all()
+    assert float(lb) <= 0.25 + 1e-6 and float(ub) >= 5.0 - 1e-6
+    node = next(n for n in model.nodes() if type(n).__name__ == 'BoundConstantOfShape')
+    assert node.batch_dim == -1
+
+
+
 if __name__ == '__main__':
     # Change to generate=True when genearting reference results
     testcase = TestConstant(generate=False)

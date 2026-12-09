@@ -117,7 +117,7 @@ condition is true:
 | --- | --- |
 | `requires_input_bounds` | Input indices whose lower and upper bounds are needed by relaxation methods |
 | `use_default_ibp` | Evaluating the primary input at its two endpoints gives valid output bounds, and every other input is fixed |
-| `ibp_intermediate` | Intermediate bounds for this unary node should use IBP instead of CROWN |
+| `ibp_intermediate` | IBP from the bounds of `inputs[0]` is never looser than a CROWN pass, and every other input is fixed |
 | `input_dependent` | Changing runtime model input values at fixed shapes can change the output; the graph forward pass propagates this state |
 | `blocks_input_dependency` | The operator derives its output from input structure and yields a value-fixed graph node |
 | `batch_dim` | The output's batch-axis index; `-1` identifies a batch-invariant layout |
@@ -143,6 +143,15 @@ fixed values.
 `BoundedModule.disabled_split_nodes` applies verifier policy.
 The verifier calls `get_split_mask()` later to select splittable coordinates
 for the current domain bounds.
+
+The `ibp_intermediate` condition holds for elementwise functions, whose IBP
+output is the exact range over the input box, and for operators that only
+rearrange or repeat values. When such a node needs intermediate bounds, the
+driver walks up `inputs[0]` through nodes with this flag to the first node
+with current bounds and applies IBP back down, instead of starting a CROWN
+pass at the node. Bounds computed this way record no A matrix. Reshape,
+Unsqueeze, Squeeze, Flatten and Expand still use the CROWN pass when their A
+is requested through `needed_A_dict`.
 
 ## 5. Implement the Required Bound Methods
 
@@ -346,6 +355,24 @@ backward LiRPA, so subclasses normally do not need to duplicate those methods.
 Here `self.lw`, `self.lb`, `self.uw`, and `self.ub` describe local lines bounding
 the activation as a function of its immediate input. They are not the
 input-root coefficients stored in a forward `LinearBound`.
+
+Exact affine and structural operators preserve shared lower and upper slopes
+through their ordinary bound methods. Their `requires_input_bounds` list is
+empty, so shared-slope validation accepts them directly.
+
+An operator that uses input bounds to construct a nonlinear relaxation returns
+`True` from `_supports_same_slope()` when it provides parallel lower and upper
+lines. Dynamic implementations may inspect fixed graph inputs, as
+`BoundPow` does for its exponent. This capability describes the relaxation's
+geometry; each propagation method still needs its own implementation. The
+[bound options](bound_opts.md#same-slope-relaxations) list supported methods.
+
+Shared-slope relaxations use fixed parameters by default. An operator returns
+`True` from `_supports_optimized_same_slope()` when it also provides an
+alpha-CROWN parameterization; `BoundRelu` provides the reference implementation.
+Operators with fixed shared-slope formulas are excluded from alpha
+initialization and reuse, so saved adaptive alpha does not select a different
+relaxation during a shared-slope solve.
 
 For optimized relaxations, read
 [`BoundSqrt`](../../auto_LiRPA/operators/convex_concave.py) together with

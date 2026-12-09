@@ -312,9 +312,10 @@ def sort_out_constr_batches(x_L, x_U, constraints, rearrange_constraints=False, 
 
     return constraints, sorted_out_batches
 
+
 def constraints_solving(
     x_L, x_U, objective, constraints, sign=-1.0,
-    sorted_out_batches={}, objective_indices=None, 
+    sorted_out_batches=None, objective_indices=None,
     constraints_enable=True, no_return_inf=False,
     max_chunk_size=None, safety_factor=0.8, solver_memory_factor=2.0,
     timer=None, 
@@ -324,7 +325,7 @@ def constraints_solving(
     use_grad=True
     ):
     r"""
-    Combined constraint solving function with conditional logic based on objective shape.
+    Normalize operands and dispatch box or constrained concretization.
 
     - If objective is eyeC or broadcastable (shape[0]=1), uses a vectorized,
         auto-chunked approach.
@@ -336,14 +337,15 @@ def constraints_solving(
     Args:
         x_L, x_U (Tensor)               : Input bounds tensors.
         objective (Tensor)              : Target coefficients (Tensor or eyeC).
-            - Tensor shape: (H, X), (1, H, X), or (N_batch, H, X).
-            - eyeC: Represents identity matrix.W
-        constraints (tuple, optional)   : Tuple (A_c, d_c) or None.
+            - Tensor shape: (1, H, X) or (N_batch, H, X).
+            - eyeC: Represents the identity matrix.
+        constraints (tuple, optional)   : Active-batch tuple (A_c, d_c) from
+                                          sort_out_constr_batches, or None.
         sign (float, optional)          : -1.0 for lower bound, +1.0 for upper bound.
         sorted_out_batches (dict, optional): Dict with pre-filtered batch masks. Please check `sort_out_constr_batches` for more info.
         constraints_enable (bool, optional): Flag for enabling constraints solving, this is set for heuristic hybrid solving, should be True by default.
-        no_return_inf (bool, optional)  :  Flag for returning inf value. If true, this function will return inf for all the infeasible subproblems.
-                        Otherwise, return naive bounds for infeasible ones.
+        no_return_inf (bool, optional)  : Replace infeasible constrained
+            objectives with naive box bounds and return an infeasibility mask.
         max_chunk_size, safety_factor, solver_memory_factor: Params for chunking memory.
                 max_chunk_size:
                         A hard upper limit on the number of problems to be processed in a single
@@ -387,20 +389,21 @@ def constraints_solving(
 
     Returns:
         bound (Tensor): Computed bounds (N_batch, H, 1).
-        infeasible_batches (boolTensor, optional) : If no_return_inf is True, `infeasible_batches` will be returned.
-                                                    It is a boolean tensor with shape (batch_size, ), with True indictating the batch is infeasible. 
+        With no_return_inf=True, return (bound, infeasible_batches), where the
+        mask has shape (N_batch,) and marks batches found infeasible by this
+        call. The mask is None when no new infeasibility is reported, including
+        box-only calls. Otherwise, return only the bound tensor.
     """
     if timer: timer.start('init')
     if timer: timer.start("concretize")
 
-    device = x_L.device
     N_batch = x_L.size(0)
-
     calculation_dtype = torch.promote_types(x_L.dtype, x_U.dtype)
     if isinstance(objective, Tensor):
         calculation_dtype = torch.promote_types(
             calculation_dtype, objective.dtype)
     if constraints is not None:
+        # The coefficient dtype participates even for empty or disabled constraints.
         calculation_dtype = torch.promote_types(
             calculation_dtype, constraints[0].dtype)
 
@@ -412,40 +415,65 @@ def constraints_solving(
           if x0 is None else x0.to(dtype=calculation_dtype))
     epsilon = epsilon.reshape((N_batch, -1, 1))
     x0 = x0.reshape((N_batch, -1, 1))
-
-    is_eyeC = isinstance(objective, eyeC)
+    if isinstance(objective, Tensor):
+        objective = objective.to(dtype=calculation_dtype)
 
     assert (act_x0 is None) == (act_eps is None), (
         'act_x0 and act_eps must be provided together')
+    if constraints is None or not constraints_enable or constraints[0].numel() == 0:
+        bound = concretize_box(x0, epsilon, objective, sign)
+        if timer: timer.add('init')
+        if timer: timer.add('concretize')
+        return (bound, None) if no_return_inf else bound
+
     if act_x0 is not None:
         act_x0 = act_x0.to(dtype=calculation_dtype)
         act_eps = act_eps.to(dtype=calculation_dtype)
     if aux_bounds is not None:
         aux_bounds = aux_bounds.to(dtype=calculation_dtype)
-    if isinstance(objective, Tensor):
-        objective = objective.to(dtype=calculation_dtype)
-    if constraints is not None:
-        constraints = (
-            constraints[0].to(dtype=calculation_dtype),
-            constraints[1].to(dtype=calculation_dtype),
-        )
+    constraints = (
+        constraints[0].to(dtype=calculation_dtype),
+        constraints[1].to(dtype=calculation_dtype),
+    )
+    return _concretize_constraints(
+        x0, epsilon, objective, constraints, sign,
+        sorted_out_batches=sorted_out_batches,
+        objective_indices=objective_indices, no_return_inf=no_return_inf,
+        max_chunk_size=max_chunk_size, safety_factor=safety_factor,
+        solver_memory_factor=solver_memory_factor, timer=timer,
+        aux_bounds=aux_bounds, act_x0=act_x0, act_eps=act_eps,
+        use_grad=use_grad)
 
-    # --- Naive Case (No Constraints) ---
-    no_constraints_condition = (constraints is None) or (constraints[0].numel() == 0)
-    if no_constraints_condition or (not constraints_enable):
-        if is_eyeC:
-            solved_obj = x0 + sign * epsilon                                    # Shape: (N_batch, X, 1)
-        else:
-            base_term = torch.einsum('bhx,bxo->bho', objective, x0)             # Shape: (N_batch, X, 1)
-            eps_term = torch.einsum('bhx,bxo->bho', objective.abs(), epsilon)   # Shape: (N_batch, X, 1)
-            solved_obj = base_term + sign * eps_term # Shape: (N_batch, H, 1)
-        if timer: timer.add("init")
-        if timer: timer.add("concretize")
-        if no_return_inf:
-            return solved_obj, None
-        else:
-            return solved_obj
 
+def concretize_box(x0, epsilon, objective, sign):
+    """Evaluate a box bound of shape ``(B, H, 1)`` from prepared operands.
+
+    The center and radius have shape ``(B, X, 1)``. The objective is
+    ``eyeC`` or has shape ``(B, H, X)`` or ``(1, H, X)``.
+    """
+    if isinstance(objective, eyeC):
+        return x0 + sign * epsilon
+    base_term = torch.einsum('bhx,bxo->bho', objective, x0)
+    eps_term = torch.einsum('bhx,bxo->bho', objective.abs(), epsilon)
+    return base_term + sign * eps_term
+
+
+def _concretize_constraints(
+        x0, epsilon, objective, constraints, sign, *, sorted_out_batches,
+        objective_indices, no_return_inf, max_chunk_size, safety_factor,
+        solver_memory_factor, timer, aux_bounds, act_x0, act_eps, use_grad):
+    """Solve enabled nonempty constraints with normalized tensor operands.
+
+    ``constraints=(A_c, d_c)`` contains the active batches. Batch filtering,
+    selected objectives, and cached naive bounds use the original batch
+    coordinates. Centers and radii have shape ``(B, X, 1)``.
+    """
+    device = x0.device
+    N_batch = x0.size(0)
+    calculation_dtype = x0.dtype
+    is_eyeC = isinstance(objective, eyeC)
+    if sorted_out_batches is None:
+        sorted_out_batches = {}
     with torch.set_grad_enabled(use_grad):
         is_broadcastable = False
         is_batch_specific = False

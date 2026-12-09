@@ -20,8 +20,7 @@ from .bound_ops import *
 from .utils import *
 from .linear_bound import LinearBound
 from .perturbations import PerturbationL0Norm, PerturbationLpNorm
-from .dynamic_forward_bound import (
-    _require_box_perturbation, _substitute_input_box)
+from .dynamic_forward_bound import _substitute_input_box
 
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
@@ -260,8 +259,6 @@ def forward_refinement(self: 'BoundedModule', node):
 
 
 def init_forward(self: 'BoundedModule', roots, dim_in):
-    if dim_in == 0:
-        raise ValueError("At least one node should have a specified perturbation")
     if self.dynamic:
         # The variable layout below is rebuilt here, so linear bounds laid out
         # over the previous one have to go. compute_bounds(x=...) already
@@ -277,10 +274,7 @@ def init_forward(self: 'BoundedModule', roots, dim_in):
         if hasattr(roots[i], 'perturbation') and roots[i].perturbation is not None:
             shape = roots[i].linear.lw.shape
             if self.dynamic:
-                if shape[1] != dim_in:
-                    raise NotImplementedError('Dynamic forward bound is not supported yet when there are multiple perturbed inputs.')
                 ptb = roots[i].perturbation
-                _require_box_perturbation(ptb)
                 _substitute_input_box(roots[i].linear, ptb)
                 # Which node owns which coefficient columns, seeded with the
                 # input's own range so a node takes its range after it. One

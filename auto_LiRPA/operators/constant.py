@@ -78,8 +78,12 @@ class BoundConstantOfShape(Bound):
 
     def forward(self, x):
         self.x = x
-        self.batch_dim = 0
-        return self.fill_value.expand(*list(x))
+        shape = x.tolist()
+        # A 0-d output has no dimension 0 to batch over.
+        self.batch_dim = 0 if shape else -1
+        if not shape:
+            return self.fill_value.reshape([])
+        return self.fill_value.expand(*shape)
 
     def bound_backward(self, last_lA, last_uA, x, **kwargs):
         if last_lA is not None:

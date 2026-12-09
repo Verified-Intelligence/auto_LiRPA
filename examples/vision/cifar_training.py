@@ -46,8 +46,11 @@ parser.add_argument("--lr_decay_milestones", nargs='+', type=int, default=[1400,
 parser.add_argument("--scheduler_name", type=str, default="SmoothedScheduler",
                     choices=["LinearScheduler", "SmoothedScheduler"], help='epsilon scheduler')
 parser.add_argument("--scheduler_opts", type=str, default="start=101,length=801,mid=0.4", help='options for epsilon scheduler')
-parser.add_argument("--bound_opts", type=str, default=None, choices=["same-slope", "zero-lb", "one-lb"],
-                    help='bound options for relu')
+parser.add_argument("--relu_lower_bound_init", type=str, default="adaptive",
+                    choices=["adaptive", "zero-lb", "one-lb"],
+                    help='ReLU bound initialization')
+parser.add_argument("--same_slope", action="store_true",
+                    help='require lower and upper relaxations to share a slope')
 parser.add_argument('--clip_grad_norm', type=float, default=8.0)
 
 args = parser.parse_args()
@@ -240,15 +243,24 @@ def main(args):
 
     ## Step 3: wrap model with auto_LiRPA
     # The second parameter dummy_input is for constructing the trace of the computational graph.
-    model = BoundedModule(model_ori, dummy_input, bound_opts={'activation_bound_option':args.bound_opts}, device=args.device)
+    model = BoundedModule(model_ori, dummy_input, bound_opts={
+        'relu': {'lower_bound_init': args.relu_lower_bound_init},
+        'same_slope': args.same_slope}, device=args.device)
     final_name1 = model.final_name
     model_loss = BoundedModule(CrossEntropyWrapper(model_ori), (dummy_input, torch.zeros(1, dtype=torch.long)),
-                               bound_opts={'activation_bound_option': args.bound_opts, 'loss_fusion': True}, device=args.device)
+                               bound_opts={
+                                   'relu': {
+                                       'lower_bound_init':
+                                           args.relu_lower_bound_init},
+                                   'same_slope': args.same_slope,
+                                   'loss_fusion': True}, device=args.device)
     # after CrossEntropyWrapper, the final name will change because of one additional input node in CrossEntropyWrapper
     final_name2 = model_loss._modules[final_name1].output_name[0]
     assert type(model._modules[final_name1]) == type(model_loss._modules[final_name2])
     if args.no_loss_fusion:
-        model_loss = BoundedModule(model_ori, dummy_input, bound_opts={'activation_bound_option':args.bound_opts}, device=args.device)
+        model_loss = BoundedModule(model_ori, dummy_input, bound_opts={
+            'relu': {'lower_bound_init': args.relu_lower_bound_init},
+            'same_slope': args.same_slope}, device=args.device)
         final_name2 = None
     model_loss = BoundDataParallel(model_loss)
 

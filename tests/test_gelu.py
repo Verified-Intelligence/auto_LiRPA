@@ -4,6 +4,7 @@ import torch
 import torch.nn as nn
 
 from auto_LiRPA import BoundedModule, BoundedTensor
+from auto_LiRPA.operators.base import Interval
 from auto_LiRPA.operators.gelu import BoundGelu, GELUOp
 from auto_LiRPA.perturbations import PerturbationLpNorm
 
@@ -61,7 +62,7 @@ def _compute_gelu_bounds(lower, upper, method, default_dtype):
 
 
 @pytest.mark.parametrize('dtype', (torch.float32, torch.float64))
-@pytest.mark.parametrize('method', ('CROWN', 'alpha-CROWN', 'forward'))
+@pytest.mark.parametrize('method', ('IBP', 'CROWN', 'alpha-CROWN', 'forward'))
 def test_gelu_bounds_follow_graph_dtype(dtype, method):
     """GeLU bounds are sound and independent of the global default dtype."""
     lower = torch.tensor([[-3.0, -0.7, 0.2]], dtype=dtype)
@@ -80,6 +81,64 @@ def test_gelu_bounds_follow_graph_dtype(dtype, method):
     computed_lower, computed_upper = bounds[0]
     assert torch.all(computed_lower <= exact_lower + tolerance)
     assert torch.all(computed_upper >= exact_upper - tolerance)
+
+
+@pytest.mark.parametrize('dtype', (torch.float32, torch.float64))
+@pytest.mark.parametrize('post_relu', (False, True))
+def test_gelu_ibp_extrema_and_input_reuse(dtype, post_relu):
+    # Include both monotone regions, intervals crossing/touching the minimum,
+    # and point intervals at zero, ordinary inputs, and the minimizer itself.
+    lower = torch.tensor(
+        [[1.0, -3.0, -1.0, GELU_MINIMIZER, GELU_MINIMIZER - 0.25, 0.0],
+         [-2.0, -0.25, 0.0, 1.0, -1.0, GELU_MINIMIZER]], dtype=dtype)
+    upper = torch.tensor(
+        [[2.0, -2.0, 0.0, GELU_MINIMIZER + 0.25, GELU_MINIMIZER, 0.0],
+         [-1.5, 0.25, 1.0, 1.0, -1.0, GELU_MINIMIZER]], dtype=dtype)
+    model = nn.Sequential(GeluModel(), nn.ReLU()) if post_relu else GeluModel()
+    bounded_model = BoundedModule(model, (lower + upper) / 2, device='cpu')
+
+    for current_lower, current_upper in (
+            (lower, upper), (lower.flip(-1), upper.flip(-1))):
+        bounded_input = BoundedTensor(
+            (current_lower + current_upper) / 2,
+            PerturbationLpNorm(x_L=current_lower, x_U=current_upper))
+        expected_lower, expected_upper = _gelu_interval_extrema(
+            current_lower, current_upper)
+        point_values = torch.nn.functional.gelu(current_lower)
+        if post_relu:
+            expected_lower = expected_lower.clamp(min=0)
+            expected_upper = expected_upper.clamp(min=0)
+            point_values = point_values.clamp(min=0)
+        # Each true entry is a point domain with one exact output value.
+        points = current_lower == current_upper
+
+        for inputs in ((bounded_input,), None):
+            actual_lower, actual_upper = bounded_model.compute_bounds(
+                x=inputs, method='IBP')
+            torch.testing.assert_close(actual_lower, expected_lower)
+            torch.testing.assert_close(actual_upper, expected_upper)
+            torch.testing.assert_close(
+                actual_lower[points], point_values[points], rtol=0, atol=0)
+            torch.testing.assert_close(
+                actual_upper[points], point_values[points], rtol=0, atol=0)
+
+
+def test_gelu_ibp_minimum_preserves_endpoint_gradients():
+    lower = torch.tensor([[-3.0, 1.0, -1.0]], dtype=torch.float64,
+                         requires_grad=True)
+    upper = torch.tensor([[-2.0, 2.0, 0.0]], dtype=torch.float64,
+                         requires_grad=True)
+    node = BoundGelu(options={})
+
+    interval = node.interval_propagate(Interval(lower, upper))
+
+    interval.lower.sum().backward()
+    # The first two minima are at the upper/lower endpoint, respectively.
+    # The third interval contains the minimizer, independent of its endpoints.
+    torch.testing.assert_close(lower.grad, torch.tensor(
+        [[0.0, 1.0833154705876864, 0.0]], dtype=torch.float64))
+    torch.testing.assert_close(upper.grad, torch.tensor(
+        [[-0.0852318010781969, 0.0, 0.0]], dtype=torch.float64))
 
 
 def _compute_mixed_gelu_bounds(inputs, method, default_dtype):

@@ -145,11 +145,57 @@ def test_max_pool_relaxations_reject_unbounded_input():
 
 
 @pytest.mark.parametrize('function', [torch.mul, torch.maximum, torch.minimum])
-def test_binary_crown_relaxations_reject_unbounded_inputs(function):
-    center = torch.zeros(1, 2)
-    with pytest.raises(OperatorCapabilityError, match='finite input bounds'):
-        _compute_unbounded_model(
-            BinaryModel(function), (center, center), method='CROWN')
+def test_binary_crown_reports_the_input_with_undefined_relaxation(function):
+    centers = (torch.tensor([[.2, .4]]), torch.tensor([[.3, .5]]))
+    model = BoundedModule(BinaryModel(function), centers, device='cpu')
+    mask = torch.tensor([[False, True]])
+
+    for input_index in (0, 1):
+        inputs = tuple(BoundedTensor(
+            center, PerturbationLpNorm(
+                x_L=center - .1,
+                x_U=(center + .1).masked_fill(mask, torch.inf)
+                if i == input_index else center + .1))
+            for i, center in enumerate(centers))
+        with pytest.raises(OperatorCapabilityError, match='finite input bounds') as error:
+            model.compute_bounds(x=inputs, method='CROWN')
+        undefined = error.value.undefined
+        assert undefined.input_index == input_index
+        assert torch.equal(undefined.no_lower, mask)
+        assert torch.equal(undefined.no_upper, mask)
+
+
+@pytest.mark.parametrize('method', ['CROWN', 'forward'])
+def test_custom_mul_can_override_the_finite_bound_check(method):
+    class CustomMul(BoundMul):
+        def require_finite_relaxation_bounds(self, lower, upper, *, operator):
+            return super().require_finite_relaxation_bounds(
+                lower, upper, operator=operator)
+
+    centers = (torch.tensor([[1.5]]), torch.tensor([[3.5]]))
+    model = BinaryModel(torch.mul)
+    native = BoundedModule(model, centers, device='cpu')
+    custom = BoundedModule(
+        model, centers, device='cpu', custom_ops={'onnx::Mul': CustomMul})
+    assert isinstance(custom.final_node(), CustomMul)
+
+    def bounds(net):
+        inputs = tuple(BoundedTensor(
+            center, PerturbationLpNorm(x_L=center - .5, x_U=center + .5))
+            for center in centers)
+        return net.compute_bounds(x=inputs, method=method)
+
+    torch.testing.assert_close(bounds(custom), bounds(native), atol=0, rtol=0)
+
+
+def test_constant_mul_selects_infinite_endpoints_by_sign():
+    lower = torch.ones(1, 3, dtype=torch.float64)
+    upper = torch.full_like(lower, torch.inf)
+    constant = lower.new_tensor([[2.0, -2.0, 0.0]])
+    lb, ub = _compute_bounds(
+        lambda x: x * constant, lower, upper, method='IBP')
+    assert torch.equal(lb, lower.new_tensor([[2.0, -torch.inf, 0.0]]))
+    assert torch.equal(ub, lower.new_tensor([[torch.inf, -2.0, 0.0]]))
 
 
 def test_mul_forward_relaxation_rejects_unbounded_inputs():
@@ -185,9 +231,11 @@ def test_softmax_mul_handles_unbounded_intermediate_bounds_by_method():
 def test_perturbed_matmul_relaxation_rejects_unbounded_inputs(method):
     data = torch.zeros(1, 2)
     weight = torch.ones(1, 2, 1)
-    with pytest.raises(OperatorCapabilityError, match='finite input bounds'):
+    with pytest.raises(OperatorCapabilityError, match='finite input bounds') as error:
         _compute_unbounded_model(
             MatMulModel(), (data, weight), method=method)
+    # A contraction mixes input coordinates into each output row.
+    assert getattr(error.value, 'undefined', None) is None
 
 
 @pytest.mark.parametrize('method', ['IBP', 'CROWN', 'forward'])
@@ -298,6 +346,29 @@ def test_cut_coefficients_follow_beta_computation_dtype():
     torch.testing.assert_close(new_lA, torch.full_like(new_lA, -2.0))
 
 
+def test_square_interval_preserves_lower_bound_with_infinite_endpoints():
+    lower = torch.tensor([[2.0, -torch.inf, -torch.inf]], dtype=torch.float64)
+    upper = torch.tensor([[torch.inf, -2.0, torch.inf]], dtype=torch.float64)
+    lb, ub = _compute_bounds(lambda x: x * x, lower, upper, method='IBP')
+    assert torch.equal(lb, lower.new_tensor([[4.0, 4.0, 0.0]]))
+    assert torch.isposinf(ub).all()
+
+
+def test_zero_constant_product_keeps_finite_endpoint_gradients():
+    coefficient = torch.tensor(0., requires_grad=True)
+    result = BoundMul.interval_propagate_constant(
+        Interval(coefficient, coefficient),
+        Interval(torch.tensor([1.]), torch.tensor([2.])),
+    )
+
+    torch.testing.assert_close(result.lower, torch.tensor([0.]))
+    torch.testing.assert_close(result.upper, torch.tensor([0.]))
+    lower_grad, = torch.autograd.grad(result.lower.sum(), coefficient)
+    upper_grad, = torch.autograd.grad(result.upper.sum(), coefficient)
+    torch.testing.assert_close(lower_grad, torch.tensor(2.))
+    torch.testing.assert_close(upper_grad, torch.tensor(1.))
+
+
 def test_ibp_widens_nan_operator_output():
     model = nn.Linear(1, 1, bias=False)
     with torch.no_grad():
@@ -331,6 +402,17 @@ def test_ibp_widens_nan_specification_output():
     assert torch.isposinf(upper).all()
 
 
+@pytest.mark.parametrize('lower', [0.0, 710.0])
+def test_exp_overflow_produces_valid_bounds(lower):
+    lower_t = torch.tensor([[lower]], dtype=torch.float64)
+    upper_t = torch.full_like(lower_t, 800.0)
+    lb, ub = _compute_bounds(
+        lambda x: torch.exp(x) - x, lower_t, upper_t, method='CROWN')
+    assert torch.isfinite(lb).all()
+    assert lb.item() <= (1.0 if lower == 0.0 else 0.0)
+    assert torch.isposinf(ub).all()
+
+
 def test_log_ibp_preserves_function_and_rejects_nonpositive_domain():
     node = BoundLog(options={})
     lower = torch.tensor([0.5])
@@ -345,6 +427,18 @@ def test_log_ibp_preserves_function_and_rejects_nonpositive_domain():
     with pytest.raises(OperatorDomainError, match="strictly positive"):
         node.interval_propagate(
             Interval(torch.tensor([-1.0]), upper))
+
+
+def test_division_by_sqrt_accepts_a_leaf_numerator():
+    lower = torch.tensor([[1.0]], dtype=torch.float64)
+    upper = torch.tensor([[2.0]], dtype=torch.float64)
+    lb, ub = _compute_bounds(
+        lambda x: x / torch.sqrt(x + 1.0), lower, upper, method='CROWN')
+    samples = torch.linspace(1.0, 2.0, 101, dtype=lower.dtype)
+    values = samples / torch.sqrt(samples + 1.0)
+    assert torch.isfinite(lb).all() and torch.isfinite(ub).all()
+    assert lb.item() <= values.min().item()
+    assert ub.item() >= values.max().item()
 
 
 def test_sqrt_ibp_accepts_zero_and_rejects_negative_domain():
@@ -382,6 +476,15 @@ def test_log_and_sqrt_reject_unbounded_linear_relaxation(function, lower):
                 input_upper,
                 method=method,
             )
+
+
+def test_exp_upper_secant_uses_the_true_lower_endpoint():
+    lower = torch.tensor([[-1e10]], dtype=torch.float64)
+    upper = torch.zeros_like(lower)
+    lb, ub = _compute_bounds(
+        lambda x: torch.exp(x) - 2e-9 * x, lower, upper, method='CROWN')
+    assert torch.isfinite(lb).all()
+    assert 20.0 <= ub.item() <= 20.0 + 1e-12
 
 
 @pytest.mark.parametrize('method', ['CROWN', 'forward', 'alpha-CROWN'])

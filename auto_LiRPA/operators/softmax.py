@@ -250,7 +250,8 @@ class BoundSoftmax(Bound):
         """CROWN backward via LSE decomposition (Wei et al., AISTATS 2023)."""
         lb = x[0].lower
         ub = x[0].upper
-        self.require_finite_relaxation_bounds(lb, ub, operator='softmax')
+        self._require_finite_relaxation_input(
+            lb, ub, operator='softmax', input_index=None)
 
         ndim = lb.ndim
         dim = self.axis if self.axis >= 0 else ndim + self.axis

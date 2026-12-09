@@ -17,12 +17,49 @@
 """ Convolution and padding operators"""
 from torch.autograd import Function
 from torch.nn import Module
+from math import prod
 from .base import *
 import numpy as np
 from .solver_utils import grb
-from ..patches import unify_shape, compute_patches_stride_padding, is_shape_used, create_valid_mask
+from ..patches import (
+    unify_shape, compute_patches_stride_padding, is_shape_used,
+    create_valid_mask)
 
 EPS = 1e-2
+
+
+def should_convert_patches_before_transpose(
+        patch, input_shape, output_shape, weight):
+    """Compare two real-grid matrices with the prospective merged patch.
+
+    Incoming and outgoing matrices can coexist during matrix propagation.
+    The estimate counts their coefficients and those of the merged patch,
+    with the common specification and batch factors canceled.
+    """
+    if patch.identity or patch.patches is None:
+        return False
+    indices = patch.unstable_idx
+    if indices is not None and (
+            not isinstance(indices, (tuple, list)) or len(indices) != 3):
+        return False
+    p = patch.patches
+    # Buffer counts assume a shared dtype; autocast can change allocation dtypes.
+    if (p.ndim != (5 if patch.unstable_idx is not None else 7) or not p.numel()
+            or p.dtype != weight.dtype or p.device != weight.device
+            or torch.is_autocast_enabled(p.device.type)):
+        return False
+    if not isinstance(patch.stride, int) and len(patch.stride) != 2:
+        return False
+    spacing = patch.inserted_zeros + 1
+    kh = p.shape[-2] + spacing * (weight.shape[-2] - 1)
+    kw = p.shape[-1] + spacing * (weight.shape[-1] - 1)
+    # Per specification/batch item, coefficients enter on the layer's output
+    # grid and leave on its input grid.
+    layer_output_elems = prod(output_shape[1:])
+    layer_input_elems = prod(input_shape[1:])
+    patch_route_elems = input_shape[1] * kh * kw
+    return layer_output_elems + layer_input_elems < patch_route_elems
+
 
 class BoundConv(Bound):
     def __init__(self, attr=None, inputs=None, output_index=0, options=None):
@@ -131,8 +168,8 @@ class BoundConv(Bound):
                     flattened_patches = patches.reshape(
                         -1, patches.size(-3), patches.size(-2), patches.size(-1))
                     pieces = F.conv_transpose2d(
-                        flattened_patches, insert_zeros(weight, last_A.inserted_zeros)
-                        , stride=self.stride)
+                        flattened_patches, weight, stride=self.stride,
+                        dilation=last_A.inserted_zeros + 1)
                     # New patch size: (out_c, batch, out_h, out_w, c, h, w) or (unstable_size, batch, c, h, w).
                     pieces = pieces.view(
                         *patches.shape[:-3], pieces.size(-3), pieces.size(-2),
@@ -570,6 +607,11 @@ class BoundConvTranspose(Bound):
             elif type(last_A) == Patches:
                 # Here we build and propagate a Patch object with (patches, stride, padding)
                 assert type(last_A) == Patches
+                # Convert before merging when the two matrices use fewer coefficients.
+                if should_convert_patches_before_transpose(
+                        last_A, self.input_shape, self.output_shape, weight):
+                    return _bound_oneside(
+                        last_A.to_matrix(self.output_shape).transpose(0, 1))
                 if last_A.identity == 0:
                     if last_A.padding_pos_masked:
                         patches = last_A.patches
@@ -587,14 +629,10 @@ class BoundConvTranspose(Bound):
                         sum_bias = 0
 
                     flattened_patches = patches.reshape(-1, patches.size(-3), patches.size(-2), patches.size(-1))
-                    # Merge patches with this layer's weights. Weight must be flipped here; and if stride != 1, we must insert zeros in the input image.
-                    # For conv_transpose2d, the weight matrix is in the (in, out, k, k) shape.
-                    # pieces = F.conv_transpose2d(flattened_patches, weight.transpose(0,1).flip(-1,-2), stride=self.stride)
-                    # pieces = F.conv_transpose2d(flattened_patches, weight.transpose(0,1).flip(-1,-2), stride=last_A.inserted_zeros + 1)
-                    # Use padding in conv_transposed2d directly.
+                    # Native dilation places the flipped kernel on the existing patch lattice.
                     pieces = F.conv_transpose2d(
-                            # Transpose because the weight has in_channel before out_channel.
-                            flattened_patches, insert_zeros(weight.transpose(0,1).flip(-1,-2), last_A.inserted_zeros))
+                            flattened_patches, weight.transpose(0,1).flip(-1,-2),
+                            dilation=last_A.inserted_zeros + 1)
                     # New patch size: (out_c, batch, out_h, out_w, c, h, w) or (unstable_size, batch, c, h, w).
                     pieces = pieces.view(*patches.shape[:-3], pieces.size(-3), pieces.size(-2), pieces.size(-1))
 
@@ -604,11 +642,17 @@ class BoundConvTranspose(Bound):
                     if last_A.unstable_idx is not None:
                         raise NotImplementedError()
                     else:
-                        assert weight.size(0) == last_A.shape[0]
-                        pieces = weight.view(weight.size(0), 1, 1, 1, weight.size(1), weight.size(2), weight.size(3)).expand(-1, *last_A.shape[1:4], -1, -1, -1)
-                        # The bias (x[2].lower) has shape (out_c,) need to make it (out_c, batch, out_h, out_w).
-                        # Here we should transpose sum_bias to set the batch dim to 1, aiming to keep it consistent with the matrix version
-                        sum_bias = x[2].lower.view(-1, 1, 1, 1).expand(-1, *last_A.shape[1:4])
+                        assert weight.size(1) == last_A.shape[0]
+                        # Identity rows select output channels; kernels act on input channels.
+                        identity_weight = weight.transpose(0, 1).flip(-1, -2)
+                        pieces = identity_weight.view(
+                            weight.size(1), 1, 1, 1, weight.size(0),
+                            weight.size(2), weight.size(3)).expand(
+                                -1, *last_A.shape[1:4], -1, -1, -1)
+                        if self.has_bias:
+                            sum_bias = x[2].lower.view(-1, 1, 1, 1).expand(-1, *last_A.shape[1:4])
+                        else:
+                            sum_bias = 0
                 else:
                     raise NotImplementedError()
                 patches_padding = last_A.padding if last_A is not None else (0, 0, 0, 0)  # (left, right, top, bottom)
@@ -622,34 +666,36 @@ class BoundConvTranspose(Bound):
                 this_stride = unify_shape(self.stride)
                 this_padding = unify_shape(self.padding)
 
-                # Compute new padding. Due to the shape flip during merging, we need to check the string/size on the dimension 3 - j.
-                # TODO: testing for asymmetric shapes.
-                padding = tuple(p * (inserted_zeros + 1) + (weight.size(3 - j//2) - 1) for j, p in enumerate(patches_padding))
+                # Patch output_padding counts cropped output windows. Layer
+                # padding shifts the zero-inserted input grid; the crop stays fixed.
+                padding = tuple(
+                    p + (inserted_zeros + 1) * (weight.size(3 - j // 2) - 1 - this_padding[j])
+                    for j, p in enumerate(patches_padding))
 
-                # Compute new output padding
-                output_padding = tuple(p * (inserted_zeros + 1) + this_padding[j] for j, p in enumerate(output_padding))
-                # When we run insert_zeros, it's missing the right most column and the bottom row.
-                # padding = (padding[0], padding[1] + inserted_zeros, padding[2], padding[3] + inserted_zeros)
-
-                # If no transposed conv so far, inserted_zero is 0.
-                # We a transposed conv is encountered, stride is multiplied on it.
                 inserted_zeros = (inserted_zeros + 1) * this_stride[0] - 1
 
-                # FIXME: disabled patches_to_matrix because not all parameters are supported.
-                if inserted_zeros == 0 and not is_shape_used(output_padding) and pieces.shape[-1] > self.input_shape[-1]:  # the patches is too large and from now on, we will use matrix mode instead of patches mode.
-                    # This is our desired matrix: the input will be flattend to (batch_size, input_channel*input_x * input_y) and multiplies on this matrix.
-                    # After multiplication, the desired output is (batch_size, out_channel*output_x*output_y).
-                    # A_matrix has size (batch, out_c*out_h*out_w, in_c*in_h*in_w)
-                    assert inserted_zeros == 0
-                    A_matrix = patches_to_matrix(pieces, self.input_shape[1:], last_A.stride, padding, last_A.output_shape, last_A.unstable_idx)
-                    if isinstance(sum_bias, Tensor) and last_A.unstable_idx is None:
-                        sum_bias = sum_bias.transpose(0, 1)
-                        sum_bias = sum_bias.reshape(sum_bias.size(0), -1).transpose(0,1)
-                    A_matrix = A_matrix.transpose(0,1)  # Spec dimension at the front.
-                    return A_matrix, sum_bias
                 new_patches = last_A.create_similar(
-                        pieces, padding=padding, inserted_zeros=inserted_zeros, output_padding=output_padding,
+                        pieces, identity=0, padding=padding, inserted_zeros=inserted_zeros, output_padding=output_padding,
                         input_shape=self.input_shape, padding_pos_masked=False)
+                # Materialized coefficients convert when a real-input matrix is smaller;
+                # identity kernels retain their shared storage.
+                spec_batch = prod(pieces.shape[:-3])
+                dense_elements = spec_batch * prod(self.input_shape[1:])
+                sparse = last_A.unstable_idx is not None
+                supported_layout = (
+                    pieces.ndim == (5 if sparse else 7)
+                    and (not sparse or (
+                        isinstance(last_A.unstable_idx, (tuple, list))
+                        and len(last_A.unstable_idx) == 3)))
+                if (last_A.identity == 0 and supported_layout and pieces.numel() > dense_elements
+                        and pieces.untyped_storage().nbytes()
+                        > dense_elements * pieces.element_size()):
+                    A_matrix = new_patches.to_matrix(self.input_shape).transpose(0, 1)
+                    if isinstance(sum_bias, Tensor) and last_A.unstable_idx is None:
+                        # Flatten (channel, height, width) in the matrix's specification order.
+                        sum_bias = sum_bias.transpose(0, 1)
+                        sum_bias = sum_bias.reshape(sum_bias.size(0), -1).transpose(0, 1)
+                    return A_matrix, sum_bias
                 return new_patches, sum_bias
             else:
                 raise NotImplementedError()
@@ -715,13 +761,14 @@ class BoundConvTranspose(Bound):
 
 
 class BoundPad(Bound):
+    """Constant NCHW padding; affine/solver paths use nonnegative zero padding."""
+
     def __init__(self, attr=None, inputs=None, output_index=0, options=None):
         super().__init__(attr, inputs, output_index, options)
-        if hasattr(attr, 'pads'):
-            self.padding = attr['pads'][2:4] + attr['pads'][6:8]
-        else:
-            self.padding = [0, 0, 0, 0]
-        assert self.padding == [0, 0, 0, 0]
+        if attr and attr.get('mode', 'constant') != 'constant':
+            raise OperatorCapabilityError(self, 'only constant padding is supported')
+        self.pad_value = 0.0
+        self.padding = [0, 0, 0, 0]
 
     def forward(self, x, pad, value=0.0):
         # TODO: padding for 3-D or more dimensional inputs.
@@ -729,8 +776,10 @@ class BoundPad(Bound):
         # x[1] should be [0,0,pad_top,pad_left,0,0,pad_bottom,pad_right]
         assert pad[0] == pad[1] == pad[4] == pad[5] == 0
         pad = [int(pad[3]), int(pad[7]), int(pad[2]), int(pad[6])]
+        value = 0.0 if value is None else float(value)
         final = F.pad(x, pad, value=value)
         self.padding = pad
+        self.pad_value = value
         return final
 
     def interval_propagate(self, *v):
@@ -751,6 +800,9 @@ class BoundPad(Bound):
 
     def bound_backward(self, last_lA, last_uA, *x, **kwargs):
         # TODO: padding for 3-D or more dimensional inputs.
+        if self.pad_value != 0 or any(p < 0 for p in self.padding):
+            raise OperatorCapabilityError(
+                self, 'affine padding bounds require zero fill and nonnegative padding')
         left, right, top, bottom = self.padding
         def _bound_oneside(last_A):
             if last_A is None:
@@ -770,6 +822,9 @@ class BoundPad(Bound):
         return [(last_lA, last_uA), (None, None), (None, None)], 0, 0
 
     def build_solver(self, *v, model, C=None, model_type="mip", solver_pkg="gurobi"):
+        if self.pad_value != 0 or any(p < 0 for p in self.padding):
+            raise OperatorCapabilityError(
+                self, 'solver padding bounds require zero fill and nonnegative padding')
         # e.g., last layer input gurobi vars (3,32,32)
         gvars_array = np.array(v[0])
         # pre_layer_shape (1,3,32,32)

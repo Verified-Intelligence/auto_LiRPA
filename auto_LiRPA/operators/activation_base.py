@@ -25,6 +25,17 @@ torch._C._jit_set_profiling_executor(False)
 torch._C._jit_set_profiling_mode(False)
 
 
+def secant_slope(lower, upper, lower_value, upper_value):
+    """Return endpoint secant slopes, using a constant line for point intervals.
+
+    Positive widths are used unchanged so the secant passes through both
+    endpoints. Equal endpoints have equal function values and a zero slope.
+    """
+    width = upper - lower
+    denominator = torch.where(width == 0, 1., width)
+    return (upper_value - lower_value) / denominator
+
+
 class BoundActivation(Bound):
     def __init__(self, attr=None, inputs=None, output_index=0, options=None):
         super().__init__(attr, inputs, output_index, options)
@@ -160,6 +171,79 @@ class BoundActivation(Bound):
 
         return LinearBound(lw, lb, uw, ub)
 
+    def bound_dynamic_forward(self, *x, max_dim=None, offset=0):
+        """Dynamic forward mode for a one-input activation, by its same-slope relaxation.
+
+        The parallel lines `k t + lb <= f(t) <= k t + ub` become `f(t) = k t + v + r w`
+        with `v = (lb + ub) / 2`, `r = (ub - lb) / 2` and one new variable `w` in
+        [-1, 1] per neuron, laid out in `dynamic_variable_ranges` as in BoundRelu.
+        """
+        if len(x) != 1:
+            raise NotImplementedError(
+                f'bound_dynamic_forward is not implemented for {self}.')
+        x = x[0]
+        if x.lower is None or x.upper is None:
+            raise ValueError(f'{self}: dynamic forward needs bounds of the input.')
+        supports = getattr(self, '_supports_same_slope', None)
+        if supports is None or not supports():
+            raise NotImplementedError(
+                f'{self}: dynamic forward needs a same-slope relaxation.')
+        lower, upper = x.lower, x.upper
+        batch, shape = lower.shape[0], lower.shape[1:]
+        count = lower[0].numel()
+
+        # 1. The same-slope relaxation without alpha; same_slope is set on this node only,
+        # for this call.
+        options = self.bound_opts
+        stage = getattr(self, 'opt_stage', None)
+        try:
+            if stage is not None:
+                self.opt_stage = None
+            self.bound_opts = {**(options if isinstance(options, dict) else {}),
+                               'same_slope': True}
+            self.bound_relax(x, init=True)
+        except OperatorCapabilityError as error:
+            raise NotImplementedError(
+                f'{self}: dynamic forward needs a same-slope relaxation.') from error
+        finally:
+            self.bound_opts = options
+            if stage is not None:
+                self.opt_stage = stage
+        lw, lb, uw, ub = (
+            torch.broadcast_to(value, lower.shape)
+            for value in (self.lw, self.lb, self.uw, self.ub))
+        if not torch.equal(lw, uw):
+            raise NotImplementedError(
+                f'{self}: the same-slope relaxation did not give parallel lines.')
+        k, v, r = lw, (lb + ub) / 2, (ub - lb) / 2
+
+        # 2. The columns of this node in the shared layout of the variables.
+        ranges = x.dynamic_variable_ranges
+        if self.name not in ranges:
+            ranges[self.name] = (
+                max(start + size for start, size in ranges.values()), count)
+        start, count = ranges[self.name]
+        assert x.tot_dim <= start
+
+        # 3. k times the input form, in the slice of columns [offset, end) (None: all columns);
+        # variables of other branches get zero coefficients.
+        end = start + count if max_dim is None else offset + max_dim
+        weight = k.unsqueeze(1) * x.lw
+        padding = min(end, start) - (offset + weight.shape[1])
+        if padding > 0:
+            weight = torch.cat(
+                [weight, weight.new_zeros(batch, padding, *shape)], dim=1)
+        # 4. This node's variables in the slice: variable i is r_i on neuron i.
+        first = max(offset, start) - start
+        last = min(end, start + count) - start
+        if last > first:
+            index = torch.arange(first, last, device=r.device)
+            new = r.new_zeros(batch, last - first, count)
+            new[:, index - first, index] = r.reshape(batch, count)[:, index]
+            weight = torch.cat([weight, new.reshape(batch, last - first, *shape)], dim=1)
+        bias = k * x.lb + v
+        return LinearBound(weight, bias, weight, bias, tot_dim=start + count)
+
     def interval_propagate(self, *v):
         h_L, h_U = v[0].lower, v[0].upper
         return Interval(self.forward(h_L), self.forward(h_U))
@@ -286,7 +370,8 @@ class BoundOptimizableActivation(BoundActivation):
             As, lbias, ubias = super().bound_backward(
                 last_lA, last_uA, x, reduce_bias=reduce_bias)
             if isinstance(last_A, Patches):
-                A_prod = As[0][1].patches if As[0][0] is None else As[0][1].patches
+                lA, uA = As[0]
+                A_prod = (lA if lA is not None else uA).patches
                 # FIXME: Unify this function with BoundReLU
                 # Save the patch size, which will be used in init_slope() to
                 # determine the number of optimizable parameters.
@@ -319,18 +404,20 @@ class BoundOptimizableActivation(BoundActivation):
             b_neg = maybe_unfold_patches(b_neg, last_A)
             unstable_idx = kwargs.get('unstable_idx', None)
             if unstable_idx is not None and isinstance(last_A, Tensor):
-                # In patches mode maybe_unfold_patches already selected the
-                # unstable specs using last_A.unstable_idx.
+                if isinstance(unstable_idx, tuple):
+                    # Matrix rows follow the start node's channel/row/column order.
+                    channels, rows, columns = unstable_idx
+                    height, width = start_node.output_shape[-2:]
+                    unstable_idx = (channels * height + rows) * width + columns
                 assert isinstance(unstable_idx, Tensor) and unstable_idx.ndim == 1
-                # Shape is (spec, batch, neurons).
-                # FIXME: Sigmoid and other activation functions should also support
-                # sparse-spec alpha, so alpha will be created with a smaller shape.
-                w_pos = self.non_deter_index_select(w_pos, index=unstable_idx, dim=0)
-                w_neg = self.non_deter_index_select(w_neg, index=unstable_idx, dim=0)
-                b_pos = self.non_deter_index_select(b_pos, index=unstable_idx, dim=0)
-                b_neg = self.non_deter_index_select(b_neg, index=unstable_idx, dim=0)
+                # A singleton spec axis broadcasts a shared relaxation.
+                w_pos, w_neg, b_pos, b_neg = (
+                    value if value.shape[0] == 1 else self.non_deter_index_select(
+                        value, index=unstable_idx, dim=0)
+                    for value in (w_pos, w_neg, b_pos, b_neg))
             A_prod, _bias = multiply_by_A_signs(
-                last_A, w_pos, w_neg, b_pos, b_neg, reduce_bias,
+                last_A, w_pos, w_neg, b_pos, b_neg,
+                reduce_bias=reduce_bias,
                 patches_padding_pos_masked=self.get_bound_opt(
                     'clampmult_patches_padding_pos_masked', False))
             return A_prod, _bias

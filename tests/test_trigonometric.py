@@ -1,10 +1,12 @@
 """Tests for periodic trigonometric bound operators."""
+import math
+
 import pytest
 import torch
 import torch.nn as nn
 
 from auto_LiRPA import BoundedModule, BoundedTensor
-from auto_LiRPA.operators.base import OperatorCapabilityError
+from auto_LiRPA.linear_bound import LinearBound
 from auto_LiRPA.operators.trigonometric import BoundCos, BoundSin
 from auto_LiRPA.perturbations import PerturbationLpNorm
 
@@ -75,7 +77,7 @@ def _exact_periodic_bounds(function, lower, upper):
 
 @pytest.mark.parametrize('function', [torch.sin, torch.cos])
 @pytest.mark.parametrize('dtype', [torch.float32, torch.float64])
-@pytest.mark.parametrize('method', ['CROWN', 'alpha-CROWN', 'forward'])
+@pytest.mark.parametrize('method', ['IBP', 'CROWN', 'alpha-CROWN', 'forward'])
 def test_periodic_bounds_are_default_independent(function, dtype, method):
     """Periodic bounds are sound and independent of the global default."""
     lower = torch.tensor([[-7.0, -1.0, 0.2]], dtype=dtype)
@@ -147,24 +149,161 @@ def test_bound_methods_share_the_same_periodic_tables(function, node_type):
             _periodic_table_tensors(node), cached_tables))
 
 
-@pytest.mark.parametrize('function,center', [
-    (torch.sin, -4 * torch.pi),
-    (torch.cos, 3.5 * torch.pi),
-])
-def test_periodic_same_slope_is_rejected(function, center):
-    """Periodic operators fail closed for the unsupported same-slope mode."""
-    lower = torch.tensor([[center - 0.01]])
-    upper = torch.tensor([[center + 0.01]])
-    value = (lower + upper) / 2
-    bounded_model = BoundedModule(
-        PeriodicModel(function), value,
-        bound_opts={'activation_bound_option': 'same-slope'},
-    )
-    bounded_input = BoundedTensor(
-        value, PerturbationLpNorm(x_L=lower, x_U=upper))
+@pytest.mark.parametrize('operator', (BoundSin, BoundCos))
+@pytest.mark.parametrize('dtype', (torch.float32, torch.float64))
+def test_periodic_same_slope_coefficients(operator, dtype):
+    """Half-period chords have the analytic parallel residual enclosure."""
+    slope = 2 / math.pi
+    excess = math.sqrt(1 - slope**2) - slope * math.acos(slope)
+    if operator is BoundSin:
+        lower = [[-math.pi / 2, 0., -4 * math.pi]]
+        upper = [[math.pi / 2, math.pi, 4 * math.pi]]
+        expected = [[slope, 0., 0.], [-excess, 0., -1.], [excess, 1., 1.]]
+    else:
+        lower = [[0., -math.pi / 2, -4 * math.pi]]
+        upper = [[math.pi, math.pi / 2, 4 * math.pi]]
+        expected = [[-slope, 0., 0.], [1 - excess, 0., -1.], [1 + excess, 1., 1.]]
+    node = operator(options={'same_slope': True})
+    node.bound_relax(LinearBound(
+        lower=torch.tensor(lower, dtype=dtype),
+        upper=torch.tensor(upper, dtype=dtype)), init=True)
+    assert torch.equal(node.lw, node.uw)
+    actual = torch.cat((node.lw, node.lb, node.ub))
+    torch.testing.assert_close(
+        actual, torch.tensor(expected, dtype=dtype), rtol=0,
+        atol=2e-5 if dtype == torch.float32 else 1e-12)
 
-    with pytest.raises(OperatorCapabilityError):
-        bounded_model.compute_bounds(x=(bounded_input,), method='CROWN')
+
+@pytest.mark.parametrize('function,node_type', (
+    (torch.sin, BoundSin), (torch.cos, BoundCos)))
+@pytest.mark.parametrize('dtype', (torch.float32, torch.float64))
+@pytest.mark.parametrize('method', (
+    'CROWN', 'forward', 'alpha-CROWN', 'forward-optimized'))
+def test_periodic_same_slope_bounds(function, node_type, dtype, method):
+    """Parallel lines enclose points, narrow boxes, and multiple periods."""
+    centers = torch.tensor(
+        [-15.2, -2 * math.pi, -math.pi, -math.pi / 2, -0.3,
+         0., 0.3, math.pi / 2, math.pi, 2 * math.pi, 15.2], dtype=dtype)
+    widths = torch.tensor(
+        [0., 1e-6, 0.02, 0.5, 2., math.pi, 2 * math.pi, 4 * math.pi],
+        dtype=dtype)
+    centers, widths = torch.meshgrid(centers, widths, indexing='ij')
+    lower = (centers - widths / 2).reshape(-1, 1)
+    upper = (centers + widths / 2).reshape(-1, 1)
+    value = (lower + upper) / 2
+    x = BoundedTensor(value, PerturbationLpNorm(x_L=lower, x_U=upper))
+    bounded = BoundedModule(
+        PeriodicModel(function), value, bound_opts={'same_slope': True})
+    kwargs = {'return_A': True} if method != 'forward-optimized' else {}
+    result = bounded.compute_bounds(x=(x,), method=method, **kwargs)
+    lb, ub = result[:2]
+    if kwargs:
+        coefficients = result[2][bounded.final_name][bounded.input_name[0]]
+        assert torch.equal(coefficients['lA'], coefficients['uA'])
+    node = next(n for n in bounded.nodes() if isinstance(n, node_type))
+    assert torch.equal(node.lw, node.uw)
+    samples = lower + (upper - lower) * torch.linspace(0., 1., 301, dtype=dtype)
+    truth = function(samples)
+    tolerance = 2e-5 if dtype == torch.float32 else 1e-12
+    assert (node.lw * samples + node.lb <= truth + tolerance).all()
+    assert (node.uw * samples + node.ub >= truth - tolerance).all()
+    assert (lb <= truth.min(dim=1, keepdim=True).values + tolerance).all()
+    assert (ub >= truth.max(dim=1, keepdim=True).values - tolerance).all()
+    reused = bounded.compute_bounds(method=method, **kwargs)
+    torch.testing.assert_close(reused[0], lb, rtol=0, atol=0)
+    torch.testing.assert_close(reused[1], ub, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize('operator,function', (
+    (BoundSin, torch.sin), (BoundCos, torch.cos)))
+@pytest.mark.parametrize('dtype', (torch.float32, torch.float64))
+def test_periodic_same_slope_large_angles_and_endpoint_gradients(
+        operator, function, dtype):
+    """Large phases and finite intervals keep bounds and gradients finite."""
+    lower = torch.tensor(
+        [[0., 0.1, math.pi / 2, -3., 1e8, -torch.finfo(dtype).max]],
+        dtype=dtype, requires_grad=True)
+    upper = torch.tensor(
+        [[0., 0.100001, math.pi / 2 + 1e-6, -2., 1e8 + 1.,
+          torch.finfo(dtype).max]], dtype=dtype, requires_grad=True)
+    node = operator(options={'same_slope': True})
+    node.bound_relax(LinearBound(lower=lower, upper=upper), init=True)
+    endpoints = torch.stack((lower, upper))
+    truth = function(endpoints)
+    assert torch.isfinite(torch.stack((node.lw, node.uw, node.lb, node.ub))).all()
+    tolerance = 2e-5 if dtype == torch.float32 else 1e-12
+    assert (node.lw * endpoints + node.lb <= truth + tolerance).all()
+    assert (node.uw * endpoints + node.ub >= truth - tolerance).all()
+    for bound in (node.lw * lower + node.lb, node.uw * upper + node.ub):
+        gradients = torch.autograd.grad(
+            bound.sum(), (lower, upper), retain_graph=True)
+        assert all(torch.isfinite(gradient).all() for gradient in gradients)
+        derivative_at_zero = 1. if operator is BoundSin else 0.
+        torch.testing.assert_close(
+            gradients[0][0, 0] + gradients[1][0, 0],
+            lower.new_tensor(derivative_at_zero), rtol=0, atol=tolerance)
+
+
+@pytest.mark.parametrize('function,node_type', (
+    (torch.sin, BoundSin), (torch.cos, BoundCos)))
+def test_periodic_same_slope_reuses_input_and_preserves_adaptive_state(
+        function, node_type):
+    """Fixed bounds ignore saved adaptive alpha and preserve its table cache."""
+    lower = torch.tensor([[-7., -1., 0.2]])
+    upper = torch.tensor([[-5., 2., 6.]])
+    value = (lower + upper) / 2
+    x = BoundedTensor(value, PerturbationLpNorm(x_L=lower, x_U=upper))
+    bounded = BoundedModule(PeriodicModel(function), value, bound_opts={
+        'optimize_bound_args': {'iteration': 2}})
+    bounded.compute_bounds(x=(x,), method='alpha-CROWN')
+    node = next(n for n in bounded.nodes() if isinstance(n, node_type))
+    alpha = {key: a.detach().clone() for key, a in node.alpha.items()}
+    tables = _periodic_table_tensors(node)
+    bounded.set_bound_opts({'same_slope': True})
+    fixed = bounded.compute_bounds(method='CROWN', reuse_alpha=True)
+    for method in ('alpha-CROWN', 'forward-optimized'):
+        actual = bounded.compute_bounds(method=method)
+        torch.testing.assert_close(actual[0], fixed[0])
+        torch.testing.assert_close(actual[1], fixed[1])
+    for key, original in alpha.items():
+        torch.testing.assert_close(node.alpha[key], original, rtol=0, atol=0)
+    bounded.set_bound_opts({'same_slope': False})
+    adaptive = bounded.compute_bounds(method='CROWN', reuse_alpha=True)
+    repeated = bounded.compute_bounds(method='CROWN', reuse_alpha=True)
+    for actual, expected in zip(repeated, adaptive):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert all(current is cached for current, cached in zip(
+        _periodic_table_tensors(node), tables))
+
+
+@pytest.mark.parametrize('function', (torch.sin, torch.cos))
+@pytest.mark.parametrize('method,reuse_method', (
+    ('alpha-CROWN', 'CROWN'), ('forward-optimized', 'forward')))
+def test_periodic_same_slope_with_optimized_relu(function, method, reuse_method):
+    """Fixed periodic lines compose with optimized ReLU and signed weights."""
+    first, last = nn.Linear(2, 2), nn.Linear(2, 1)
+    with torch.no_grad():
+        first.weight.copy_(torch.tensor([[1., 2.], [-0.5, 1.]]))
+        first.bias.copy_(torch.tensor([0.2, 1.]))
+        last.weight.copy_(torch.tensor([[1., -1.]]))
+        last.bias.fill_(0.1)
+    model = nn.Sequential(first, nn.ReLU(), PeriodicModel(function), last)
+    lower, upper = torch.tensor([[-2., -1.]]), torch.tensor([[1., 2.]])
+    value = (lower + upper) / 2
+    x = BoundedTensor(value, PerturbationLpNorm(x_L=lower, x_U=upper))
+    bounded = BoundedModule(model, value, bound_opts={
+        'same_slope': True, 'optimize_bound_args': {'iteration': 3}})
+    optimized = bounded.compute_bounds(x=(x,), method=method)
+    reused = bounded.compute_bounds(method=reuse_method, reuse_alpha=True)
+    repeated = bounded.compute_bounds(method=reuse_method, reuse_alpha=True)
+    points = torch.cartesian_prod(torch.linspace(-2., 1., 41),
+                                  torch.linspace(-1., 2., 41))
+    truth = model(points)
+    for lb, ub in (optimized, reused):
+        assert lb.item() <= truth.min().item() + 1e-5
+        assert ub.item() >= truth.max().item() - 1e-5
+    for actual, expected in zip(repeated, reused):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 def test_each_periodic_node_owns_tables_in_mixed_dtype_graph():

@@ -18,7 +18,8 @@
 import torch
 from torch.nn import Module
 from .base import *
-from .activation_base import BoundActivation, BoundOptimizableActivation
+from .activation_base import BoundActivation, BoundOptimizableActivation, secant_slope
+from .clampmult import multiply_by_A_signs
 
 
 class BoundLog(BoundActivation):
@@ -47,7 +48,7 @@ class BoundLog(BoundActivation):
         if init:
             self.init_linear_relaxation(x)
         rl, ru = self.forward(x.lower), self.forward(x.upper)
-        ku = (ru - rl) / (x.upper - x.lower + epsilon)
+        ku = secant_slope(x.lower, x.upper, rl, ru)
         self.add_linear_relaxation(mask=None, type='lower', k=ku, x0=x.lower, y0=rl)
         m = (x.lower + x.upper) / 2
         k = torch.reciprocal(m)
@@ -118,7 +119,7 @@ class BoundSqrt(BoundOptimizableActivation):
 
         sqrt_l = self.forward(x.lower)
         sqrt_u = self.forward(x.upper)
-        k = (sqrt_u - sqrt_l) / (x.upper - x.lower).clamp(min=1e-8)
+        k = secant_slope(x.lower, x.upper, sqrt_l, sqrt_u)
         self.add_linear_relaxation(mask=None, type='lower', k=k, x0=x.lower)
 
     def interval_propagate(self, *v):
@@ -183,7 +184,7 @@ class BoundReciprocal(BoundOptimizableActivation):
             torch.full_like(lower, -torch.inf),
             lower)
         upper = torch.where(
-            crosses_zero | zero_only,
+            crosses_zero | (h_L == 0),
             torch.full_like(upper, torch.inf),
             upper)
         return Interval(lower, upper)
@@ -299,13 +300,14 @@ class BoundExp(BoundOptimizableActivation):
         lw = x.lw * kl.unsqueeze(1)
         lb = kl * (x.lb - m + 1)
 
-        ku = (exp_u - exp_l) / (x.upper - x.lower + epsilon)
+        ku = secant_slope(x.lower, x.upper, exp_l, exp_u)
         uw = x.uw * ku.unsqueeze(1)
         ub = x.ub * ku - ku * x.lower + exp_l
 
         return LinearBound(lw, lb, uw, ub)
 
-    def bound_backward(self, last_lA, last_uA, x, **kwargs):
+    def bound_backward(self, last_lA, last_uA, x, start_node=None,
+                       start_shape=None, reduce_bias=True, **kwargs):
         # Special case when computing log_softmax (FIXME: find a better solution, this trigger condition is not reliable).
         if self.loss_fusion and last_lA is None and last_uA is not None and torch.min(
                 last_uA) >= 0 and x.batch_dim != -1:
@@ -322,7 +324,7 @@ class BoundExp(BoundOptimizableActivation):
             adjusted_upper = x.upper - self.max_input
             # relaxation for upper bound only (used in loss fusion)
             exp_l, exp_u = torch.exp(adjusted_lower), torch.exp(adjusted_upper)
-            k = (exp_u - exp_l) / (adjusted_upper - adjusted_lower).clamp(min=1e-8)
+            k = secant_slope(adjusted_lower, adjusted_upper, exp_l, exp_u)
             if k.requires_grad:
                 k = k.clamp(min=1e-8)
             uA = last_uA * k.unsqueeze(0)
@@ -344,42 +346,105 @@ class BoundExp(BoundOptimizableActivation):
             ubias -= (A.reshape(batch_size, -1) * self.max_input.reshape(batch_size, -1)).sum(dim=-1).unsqueeze(0)
             return [(None, uA)], 0, ubias
         else:
-            As, lbias, ubias = super().bound_backward(last_lA, last_uA, x, **kwargs)
-            lA, uA = As[0]
-            lA, lbias = self._check_nan(lA, lbias, last_lA, 0)
-            uA, ubias = self._check_nan(uA, ubias, last_uA, torch.inf)
+            self._start = start_node.name
+            optimized = self.opt_stage in ['opt', 'reuse']
+            self.bound_relax(x, init=True, dim_opt=start_shape if optimized else None)
+
+            def propagate(last_A, lower):
+                if last_A is None:
+                    return None, 0
+                index = 0 if lower else 1
+                planes = [self.lw, self.lb, self.uw, self.ub]
+                planes = [v[index] if optimized else v.unsqueeze(0) for v in planes]
+                planes = [maybe_unfold_patches(v, last_A) for v in planes]
+                unstable = kwargs.get('unstable_idx')
+                if optimized and unstable is not None and isinstance(last_A, Tensor):
+                    if isinstance(unstable, tuple):
+                        c, h, w = unstable
+                        height, width = start_node.output_shape[-2:]
+                        unstable = (c * height + h) * width + w
+                    planes = [v if v.shape[0] == 1 else self.non_deter_index_select(
+                        v, index=unstable, dim=0) for v in planes]
+                if self.batch_dim == -1:
+                    assert reduce_bias and not optimized
+                    planes = [v.unsqueeze(1) for v in planes]
+                lw, lb, uw, ub = planes
+                wp, bp, wn, bn = (lw, lb, uw, ub) if lower else (uw, ub, lw, lb)
+                patches = isinstance(last_A, Patches)
+                coefficients = last_A.patches if patches else last_A
+                # Only a strictly signed coefficient selects a relaxation.
+                # Determine discarded rows before the shared sign multiplication.
+                unavailable = (((coefficients > 0) & (~torch.isfinite(wp) | ~torch.isfinite(bp)))
+                               | ((coefficients < 0) & (~torch.isfinite(wn) | ~torch.isfinite(bn))))
+                row_dims = (coefficients.ndim - 3 if patches and coefficients.ndim != 6 else 2)
+                bad = (unavailable.flatten(row_dims).any(-1)
+                       if reduce_bias and unavailable.ndim > row_dims else unavailable)
+                mask = bad.reshape(*bad.shape, *([1] * (coefficients.ndim - bad.ndim)))
+                safe = torch.where(mask, 0., coefficients)
+                safe_A = last_A.create_similar(safe) if patches else safe
+                # Unselected unavailable planes also need finite placeholders:
+                # zero rows must never evaluate 0 * infinity.
+                wp, bp, wn, bn = [torch.where(torch.isfinite(v), v, 0.) for v in (wp, bp, wn, bn)]
+                if self.batch_dim == -1:
+                    # Match BoundActivation: zero takes the negative-side derivative.
+                    positive = safe > 0
+                    A = safe * torch.where(positive, wp, wn)
+                    bias = safe * torch.where(positive, bp, bn)
+                    if bias.ndim > 2:
+                        bias = bias.sum(dim=tuple(range(2, bias.ndim)))
+                else:
+                    A, bias = multiply_by_A_signs(
+                        safe_A, wp, wn, bp, bn, reduce_bias=reduce_bias,
+                        patches_padding_pos_masked=self.get_bound_opt(
+                            'clampmult_patches_padding_pos_masked', False))
+                bias = torch.where(bad.reshape_as(bias), -torch.inf if lower else torch.inf, bias)
+                return A, bias
+
+            lA, lbias = propagate(last_lA, True)
+            uA, ubias = propagate(last_uA, False)
+            last_A = last_lA if last_lA is not None else last_uA
+            if not optimized and isinstance(last_A, Patches):
+                product = (lA if lA is not None else uA).patches
+                self.patch_size[start_node.name] = (
+                    [last_A.output_shape[1], product.size(1), *last_A.output_shape[2:4],
+                     *product.shape[-3:]] if last_A.unstable_idx is not None else product.size())
+            lA, lbias = self._repair_affine_rows(lA, lbias, last_lA, lower=True)
+            uA, ubias = self._repair_affine_rows(uA, ubias, last_uA, lower=False)
             return [(lA, uA)], lbias, ubias
 
-    def _check_nan(self, A, bias, last_A, const_bound):
-        """Check for NaN caused by 0 in A and inf in lw/lb/uw/ub.
-        It can happen if the pre-activation bounds are very loose for exp.
-        """
-        if A is None:
+    @staticmethod
+    def _repair_affine_rows(A, bias, last_A, lower):
+        """An unavailable affine row falls back to exp's signed global range."""
+        if A is None or bias.numel() == 0:
             return A, bias
-        if bias.isnan().any():
-            # These assertions ensure that 0 is in A and inf is in lw/lb/uw/ub
-            assert not last_A.isnan().any()
-            assert not last_A.isinf().any()
-            assert not self.lw.isnan().any()
-            assert not self.uw.isnan().any()
-            assert not self.lb.isnan().any()
-            assert not self.ub.isnan().any()
-            A_ = A.view(-1, *A.shape[2:]).clone()
-            bias_ = bias.view(-1).clone()
-            mask = bias_.isnan()
-            A_[mask] = 0
-            assert (last_A >= 0).all()
-            bias_[mask] = const_bound if (last_A != 0).any() else 0.
-            A = A_.view(A.shape)
-            bias = bias_.view(bias.shape)
-        return A, bias
+        coefficients = A.patches if isinstance(A, Patches) else A
+        # Each bias entry corresponds to a dense specification, a patch
+        # position, or a single product when the bias reduction is deferred.
+        finite = torch.isfinite(coefficients).reshape(bias.numel(), -1).all(1)
+        offsets = bias.reshape(-1)
+        unbounded = -torch.inf if lower else torch.inf
+        invalid = ~finite | offsets.isnan() | (offsets == -unbounded)
+        if not invalid.any():
+            return A, bias
+
+        rows = coefficients.reshape(bias.numel(), -1)
+        incoming = last_A.patches if isinstance(last_A, Patches) else last_A
+        incoming = incoming.reshape_as(rows)
+        # exp is nonnegative, giving a finite global bound only on the
+        # lower side of a nonnegative row or the upper side of a nonpositive row.
+        finite_side = (incoming >= 0).all(1) if lower else (incoming <= 0).all(1)
+        finite_side = finite_side & torch.isfinite(incoming).all(1)
+        fallback = torch.full_like(offsets, unbounded).masked_fill(finite_side, 0.)
+        repaired = torch.where(invalid.unsqueeze(1), 0., rows).reshape_as(coefficients)
+        if isinstance(A, Patches):
+            repaired = A.create_similar(repaired)
+        return repaired, torch.where(invalid, fallback, offsets).reshape_as(bias)
 
     def bound_relax(self, x, init=False, dim_opt=None):
         self.require_finite_relaxation_bounds(x.lower, x.upper, operator='exp')
         if init:
             self.init_linear_relaxation(x, dim_opt)
-        min_val = -1e9
-        l, u = x.lower.clamp(min=min_val), x.upper.clamp(min=min_val)
+        l, u = x.lower, x.upper
         if self.opt_stage in ['opt', 'reuse']:
             self.alpha[self._start].data[:2] = torch.min(torch.max(
                 self.alpha[self._start].data[:2], x.lower), x.upper)
@@ -389,8 +454,15 @@ class BoundExp(BoundOptimizableActivation):
         exp_l, exp_m, exp_u = torch.exp(x.lower), torch.exp(m), torch.exp(x.upper)
         k = exp_m
         self.add_linear_relaxation(mask=None, type='lower', k=k, x0=m, y0=exp_m)
-        k = (exp_u - exp_l) / (u - l).clamp(min=1e-8)
+        k = secant_slope(l, u, exp_l, exp_u)
         self.add_linear_relaxation(mask=None, type='upper', k=k, x0=l, y0=exp_l)
+        # On overflow, use the valid planes exp(x) >= 0 and exp(x) <= +inf.
+        overflow = ~(torch.isfinite(self.lw) & torch.isfinite(self.lb))
+        self.lw.masked_fill_(overflow, 0.)
+        self.lb.masked_fill_(overflow, 0.)
+        overflow = ~(torch.isfinite(self.uw) & torch.isfinite(self.ub))
+        self.uw.masked_fill_(overflow, 0.)
+        self.ub.masked_fill_(overflow, torch.inf)
 
     def _init_opt_parameters_impl(self, size_spec, **kwargs):
         """Implementation of init_opt_parameters for each start_node."""

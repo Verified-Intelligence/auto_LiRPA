@@ -65,7 +65,8 @@ class TestMaxPool(TestCase):
                         device=self.default_device, dtype=self.default_dtype)
                     if not self.generate:
                         data = torch.load(data_path + 'maxpool_test_data_{}-{}-{}-{}'.format(kernel_size, padding, kernel_size, conv_padding), weights_only=False)
-                        image = data['input']
+                        # The reference supplies the nominal input; the test defines the box.
+                        image = data['input'].as_subclass(torch.Tensor)
                         model_ori(image)
                         model_ori.load_state_dict(data['model'])
                     else:
@@ -81,9 +82,8 @@ class TestMaxPool(TestCase):
                     eps = 0.3
                     norm = np.inf
                     ptb = PerturbationLpNorm(norm=norm, eps=eps)
-                    image = BoundedTensor(image, ptb)
-
-                    lb, ub = model.compute_bounds((image,))
+                    bounded_image = BoundedTensor(image, ptb)
+                    lb, ub = model.compute_bounds((bounded_image,))
 
                     if self.generate:
                         torch.save(

@@ -165,6 +165,7 @@ def concretize_root(self, root, batch_size, output_dim,
     #                           Constrained solving will be further applied on these neurons. Shape (batchsize, n_h_neurons)
     # save_bounds:          A flag determining whether to save naive bounds (to avoid redundant computation)
 
+    policy = self.relaxation_policy
     if average_A and isinstance(root, BoundParams):
         lA = root.lA.mean(
             node_start.batch_dim + 1, keepdim=True
@@ -208,6 +209,10 @@ def concretize_root(self, root, batch_size, output_dim,
                 root.center, uA, sign=+1, aux=root.aux
             ) if uA is not None else None
 
+        if policy is not None:
+            lb = policy.widen_box(root, lA, lb, -1) if lA is not None else None
+            ub = policy.widen_box(root, uA, ub, 1) if uA is not None else None
+
         if (isinstance(root.perturbation, PerturbationLpNorm) 
             and root.perturbation.constraints is not None
             and root.perturbation.sorted_out_batches["infeasible_batches"] is not None):
@@ -232,21 +237,24 @@ def concretize_root(self, root, batch_size, output_dim,
             # Parameter node without a batch dimension
             batch_size_ = 1
 
-        def concretize_constant(A):
+        def concretize_constant(A, sign):
             if isinstance(A, eyeC):
-                return fv.view(batch_size_, -1)
+                out = fv.view(batch_size_, -1)
             elif isinstance(A, Patches):
                 # Root contributions use [batch_size, spec]. Dense patches
                 # retain spatial output dimensions and must be flattened.
                 out = A.matmul(fv, input_shape=input_shape)
-                return out.reshape(out.shape[0], -1)
+                out = out.reshape(out.shape[0], -1)
             elif type(root) == BoundInput:
-                return A.matmul(fv.view(batch_size_, -1, 1)).squeeze(-1)
+                out = A.matmul(fv.view(batch_size_, -1, 1)).squeeze(-1)
             else:
-                return A.matmul(fv.view(-1, 1)).squeeze(-1)
+                out = A.matmul(fv.view(-1, 1)).squeeze(-1)
+            if policy is not None:
+                out = policy.widen_constant_root(A, fv, out, sign, root, input_shape=input_shape)
+            return out
 
-        lb = concretize_constant(lA) if (lA is not None) else None
-        ub = concretize_constant(uA) if (uA is not None) else None
+        lb = concretize_constant(lA, -1) if (lA is not None) else None
+        ub = concretize_constant(uA, 1) if (uA is not None) else None
 
     return lb, ub, has_constraints
 
@@ -264,8 +272,11 @@ def backward_concretize(self, batch_size, output_dim, lb=None, ub=None,
         lb = lb.reshape(lb.shape[0], -1)
     if isinstance(ub, torch.Tensor) and ub.ndim > 2:
         ub = ub.reshape(ub.shape[0], -1)
+    policy = self.relaxation_policy
+    if policy is not None:
+        lb, ub = policy.widen_bias(lb, ub, roots)
 
-    def add_b(b1, b2):
+    def add_b(b1, b2, sign):
         if b2 is None:
             return b1
         elif b1 is None:
@@ -277,7 +288,7 @@ def backward_concretize(self, batch_size, output_dim, lb=None, ub=None,
         if torch.is_tensor(b2) and torch.isinf(b2).all():
             return b2
         else:
-            return b1 + b2
+            return policy.add(b1, b2, sign) if policy is not None else b1 + b2
 
     has_constraints = False
     for root in roots:
@@ -291,8 +302,8 @@ def backward_concretize(self, batch_size, output_dim, lb=None, ub=None,
 
         has_constraints = has_constraints | has_constraints_this_root
 
-        lb = add_b(lb, root.lb)
-        ub = add_b(ub, root.ub)
+        lb = add_b(lb, root.lb, -1)
+        ub = add_b(ub, root.ub, 1)
 
     return lb, ub, has_constraints
 

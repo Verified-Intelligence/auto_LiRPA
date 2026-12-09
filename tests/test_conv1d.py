@@ -69,7 +69,9 @@ class TestConv1D(TestCase):
                     model_ori = model_ori.to(dtype=self.default_dtype, device=self.default_device)
                     if not self.generate:
                         data = torch.load(data_path + 'conv1d_test_data_{}-{}-{}'.format(kernel_size, padding, stride), weights_only=False)
-                        image = data['input'].to(dtype=self.default_dtype, device=self.default_device)
+                        # The reference supplies the nominal input; the test defines the box.
+                        image = data['input'].as_subclass(torch.Tensor)
+                        image = image.to(dtype=self.default_dtype, device=self.default_device)
                         model_ori(image)
                         model_ori.load_state_dict(data['model'])
                     else:
@@ -83,8 +85,8 @@ class TestConv1D(TestCase):
                     eps = 0.3
                     norm = np.inf
                     ptb = PerturbationLpNorm(norm=norm, eps=eps)
-                    image = BoundedTensor(image, ptb)
-                    lb, ub, A = model.compute_bounds((image,), return_A=True, needed_A_dict={model.output_name[0]:model.input_name[0]},)
+                    bounded_image = BoundedTensor(image, ptb)
+                    lb, ub, A = model.compute_bounds((bounded_image,), return_A=True, needed_A_dict={model.output_name[0]:model.input_name[0]},)
                     '''
                     # 1. testing if lb == ub == pred when eps = 0
                     assert (lb == ub).all() and torch.allclose(lb,pred,rtol=1e-5) and torch.allclose(ub,pred,rtol=1e-5)

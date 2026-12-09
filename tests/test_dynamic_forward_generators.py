@@ -9,6 +9,7 @@ import torch
 import torch.nn as nn
 
 from auto_LiRPA import BoundedModule, BoundedTensor
+from auto_LiRPA.operators.gelu import GELU
 from auto_LiRPA.operators.relu import BoundRelu
 from auto_LiRPA.perturbations import PerturbationLpNorm
 
@@ -28,6 +29,34 @@ def _conv(dtype=_DT):
                          nn.ReLU(), nn.Flatten(),
                          nn.Linear(3 * 4 * 4, 6, dtype=dtype), nn.ReLU(),
                          nn.Linear(6, 2, dtype=dtype))
+
+
+class _Smooth(nn.Module):
+    """Same-slope activations (tanh, sin, GELU) and a product with a constant."""
+
+    def __init__(self, dtype=_DT):
+        super().__init__()
+        torch.manual_seed(5)
+        self.linear1 = nn.Linear(3, 6, dtype=dtype)
+        self.linear2 = nn.Linear(6, 6, dtype=dtype)
+        self.linear3 = nn.Linear(6, 6, dtype=dtype)
+        self.linear4 = nn.Linear(6, 2, dtype=dtype)
+        self.gelu = GELU()
+        self.register_buffer('scale', torch.linspace(-2, 2, 6, dtype=dtype))
+
+    def forward(self, x):
+        x = torch.tanh(self.linear1(x))
+        x = self.scale * torch.sin(self.linear2(x))
+        return self.linear4(self.gelu(self.linear3(x)))
+
+
+def _model(name):
+    """The network called `name` and its input shape."""
+    if name == 'chain':
+        return _chain(), (1, 3)
+    if name == 'conv':
+        return _conv(), (1, 1, 7, 7)
+    return _Smooth(), (1, 3)
 
 
 def _run(model, shape, max_dim=int(1e9), dtype=_DT, eps=1.0):  # noqa: E302
@@ -147,12 +176,11 @@ def test_C_bounds_agree_with_raw_generators_across_request_modes(max_dim):
             assert set(result[2]) == set(requested)
 
 
-@pytest.mark.parametrize('name', ['chain', 'conv'])
+@pytest.mark.parametrize('name', ['chain', 'conv', 'smooth'])
 def test_G_is_what_compute_bounds_concretized(name):
     """The generators are the pass's own bound: concretizing them gives the
     bounds compute_bounds returned."""
-    model, shape = ((_chain(), (1, 3)) if name == 'chain'
-                    else (_conv(), (1, 1, 7, 7)))
+    model, shape = _model(name)
     bm, bm_x, _, _ = _run(model, shape)
     lower, upper, generators = bm.compute_bounds(
         x=(bm_x,), method='dynamic-forward',
@@ -165,11 +193,10 @@ def test_G_is_what_compute_bounds_concretized(name):
                                rtol=0, atol=1e-12)
 
 
-@pytest.mark.parametrize('name', ['chain', 'conv'])
+@pytest.mark.parametrize('name', ['chain', 'conv', 'smooth'])
 def test_G_contains_the_network(name):
     """Whatever they describe still has to be an over-approximation."""
-    model, shape = ((_chain(), (1, 3)) if name == 'chain'
-                    else (_conv(), (1, 1, 7, 7)))
+    model, shape = _model(name)
     bm, bm_x, _, _ = _run(model, shape)
     G, c = _generators_of(bm, bm_x)
     lower = c - G.abs().sum(1)
@@ -181,13 +208,42 @@ def test_G_contains_the_network(name):
     assert (upper >= v.max(0).values - 1e-9).all()
 
 
-@pytest.mark.parametrize('name', ['chain', 'conv'])
+@pytest.mark.parametrize('activation', [torch.tanh, torch.sin, GELU()],
+                         ids=['tanh', 'sin', 'gelu'])
+def test_one_same_slope_layer_matches_crown(activation):
+    """Through one activation (and a product with a constant), dynamic forward
+    and same-slope CROWN apply the same parallel lines once: equal bounds."""
+    torch.manual_seed(7)
+    linear1, linear2 = nn.Linear(3, 6, dtype=_DT), nn.Linear(6, 2, dtype=_DT)
+    scale = torch.linspace(-2, 2, 6, dtype=_DT)
+
+    class OneLayer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.linear1, self.linear2, self.activation = linear1, linear2, activation
+            self.register_buffer('scale', scale)
+
+        def forward(self, x):
+            return self.linear2(self.scale * self.activation(self.linear1(x)))
+
+    x_L = torch.full((1, 3), -1., dtype=_DT)
+    centre = torch.zeros_like(x_L)
+    bm = BoundedModule(OneLayer(), centre, device='cpu',
+                       bound_opts={'same_slope': True})
+    bx = BoundedTensor(centre, PerturbationLpNorm(
+        norm=float('inf'), x_L=x_L, x_U=-x_L))
+    want = bm.compute_bounds(x=(bx,), method='CROWN')
+    got = bm.compute_bounds(x=(bx,), method='dynamic-forward')
+    for g, w in zip(got, want):
+        torch.testing.assert_close(g, w, rtol=0, atol=1e-12)
+
+
+@pytest.mark.parametrize('name', ['chain', 'conv', 'smooth'])
 @pytest.mark.parametrize('split', ['one', 'half', 'all-but-one'])
 def test_G_does_not_depend_on_forward_max_dim(name, split):
     """However `forward_max_dim` splits the variables into slices, the
     centre and generators are the same."""
-    model, shape = ((_chain(), (1, 3)) if name == 'chain'
-                    else (_conv(), (1, 1, 7, 7)))
+    model, shape = _model(name)
     bm, bm_x, _, _ = _run(model, shape)
     want = {n.name: _generators_of(bm, bm_x, n) for n in _nodes(bm)}
     n_variables = max(r.shape[1] for r, _ in want.values())
@@ -474,7 +530,7 @@ def test_it_agrees_with_same_slope_crown(relu_layers):
     eps = 0.4
     x0 = torch.linspace(-1., 1., 4, dtype=_DT).reshape(1, 4)
     bm = BoundedModule(model, x0, device='cpu', bound_opts={
-        'activation_bound_option': 'same-slope',
+        'same_slope': True,
         'sparse_features_alpha': False, 'sparse_spec_alpha': False})
     bx = BoundedTensor(x0, PerturbationLpNorm(
         norm=float('inf'), x_L=x0 - eps, x_U=x0 + eps))
@@ -621,7 +677,8 @@ def test_a_mostly_fixed_box_has_a_variable_per_moving_coordinate():
 
 
 @pytest.mark.parametrize('ptb', ['l2', 'no_box'])
-def test_a_perturbation_that_is_not_a_box_is_refused(ptb):
+@pytest.mark.parametrize('method', ['dynamic-forward', 'dynamic-forward-optimized'])
+def test_a_perturbation_that_is_not_a_box_is_refused(ptb, method):
     """Without an explicit box the variables would describe a point: refuse."""
     model = _chain()
     x = torch.zeros(1, 3, dtype=_DT)
@@ -629,8 +686,32 @@ def test_a_perturbation_that_is_not_a_box_is_refused(ptb):
     bx = BoundedTensor(x, PerturbationLpNorm(norm=2, eps=1.0) if ptb == 'l2'
                        else PerturbationLpNorm(norm=float('inf'), eps=0.5))
     with pytest.raises(NotImplementedError, match='Linf'):
-        bm.compute_bounds(x=(bx,), method='dynamic-forward',
+        bm.compute_bounds(x=(bx,), method=method,
                           return_generators=True)
+
+
+@pytest.mark.parametrize('both_perturbed', [False, True])
+def test_dynamic_forward_accepts_one_perturbed_input_with_fixed_auxiliaries(
+        both_perturbed):
+    """Dynamic variables describe one perturbed root plus fixed operands."""
+    class AddInputs(nn.Module):
+        def forward(self, x, y):
+            return x + y
+
+    x = torch.zeros(1, 1, dtype=_DT)
+    y = torch.full_like(x, 2.)
+    bm = BoundedModule(AddInputs(), (x, y), device='cpu')
+    bounded_x = BoundedTensor(x, PerturbationLpNorm(x_L=x - 1, x_U=x + 1))
+    second = (BoundedTensor(y, PerturbationLpNorm(x_L=y - 1, x_U=y + 1))
+              if both_perturbed else y)
+    if both_perturbed:
+        with pytest.raises(NotImplementedError, match='multiple perturbed inputs'):
+            bm.compute_bounds(x=(bounded_x, second), method='dynamic-forward')
+    else:
+        lower, upper = bm.compute_bounds(
+            x=(bounded_x, second), method='dynamic-forward')
+        torch.testing.assert_close(lower, torch.full_like(x, 1.))
+        torch.testing.assert_close(upper, torch.full_like(x, 3.))
 
 
 @pytest.mark.parametrize('method', [

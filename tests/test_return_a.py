@@ -23,6 +23,11 @@ class TwoInputAffine(nn.Module):
         return first.sum(dim=-1, keepdim=True) - 2 * second
 
 
+class TwoInputRelu(nn.Module):
+    def forward(self, first, second):
+        return torch.relu(first).sum(dim=-1, keepdim=True) - 2 * second
+
+
 class TwoInputBranches(nn.Module):
     def forward(self, first, second):
         first_branch = first + 1
@@ -158,7 +163,9 @@ def test_optimized_return_a_rejects_an_unaligned_default_query():
     second_lower = torch.tensor([[3.0]])
     second_upper = torch.tensor([[5.0]])
     model = BoundedModule(
-        TwoInputAffine(),
+        # The unstable ReLU gives the optimizer actual alpha parameters;
+        # the best-iteration A selection applies to the primary input only.
+        TwoInputRelu(),
         ((first_lower + first_upper) / 2,
          (second_lower + second_upper) / 2),
         device='cpu')
@@ -307,7 +314,7 @@ def test_forward_a_reuses_cached_input_and_recomputes_coefficients(
     torch.testing.assert_close(reconstructed[1], upper)
 
 
-@pytest.mark.parametrize('method', ['forward', 'CROWN'])
+@pytest.mark.parametrize('method', ['forward', 'CROWN', 'alpha-CROWN'])
 def test_return_a_provides_independently_concretizable_input_entries(method):
     """Each multi-input entry folds other roots into its own bias."""
     first_lower = torch.tensor([[1.0, -1.0]])

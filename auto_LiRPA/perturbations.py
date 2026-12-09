@@ -14,6 +14,7 @@
 ##        contained in the LICENSE file in the repository root.       ##
 ##                                                                     ##
 #########################################################################
+import copy
 import json
 import math
 import os
@@ -30,7 +31,10 @@ class Perturbation:
     Base class for an input or parameter perturbation specification.
 
     Built-in implementations cover Lp balls, L0 changes, affine uncertainty,
-    and synonym substitution.
+    and synonym substitution. A concrete type can implement
+    `_copy_with_converted_inputs(convert)` to return its input domain on
+    the target device and dtype, or `NotImplemented` for unsupported state.
+    `convert` moves tensor fields and passes through scalar values and None.
     """
 
     def __init__(self):
@@ -76,6 +80,11 @@ class PerturbationL0Norm(Perturbation):
         self.x_U = x_U
         self.x_L = x_L
         self.ratio = ratio
+
+    def _copy_with_converted_inputs(self, convert):
+        # The L0 budget counts coordinates independently of the input precision.
+        return PerturbationL0Norm(convert(self.eps, preserve_dtype=True), convert(self.x_L),
+                                  convert(self.x_U), convert(self.ratio))
 
     def concretize(self, x, A, sign=-1, aux=None):
         if A is None:
@@ -135,7 +144,9 @@ class PerturbationLpNorm(Perturbation):
         they define the box and take precedence over ``eps``.
 
         Args:
-            eps: Perturbation radius, either scalar or batched tensor.
+            eps: Perturbation radius, either scalar or batched tensor. For
+                finite p, batched radii contain one scalar per sample, such
+                as shape (B,) or (B, 1).
             norm: Norm order.
             x_L: Input lower bounds with shape ``(B, *input_shape[1:])``.
             x_U: Input upper bounds with the same shape as ``x_L``.
@@ -188,6 +199,22 @@ class PerturbationLpNorm(Perturbation):
 
         self._use_grad = False
 
+    def _copy_with_converted_inputs(self, convert):
+        if (self.constraints is not None or self.sorted_out_batches is not None
+                or self.aux_lb is not None or self.aux_ub is not None
+                or self.objective_indices is not None):
+            return NotImplemented
+        # Endpoints define an explicit box; its center, radius and sparse
+        # forward coordinates belong to the target representation.
+        box = self.norm == np.inf and self.x_L is not None and self.x_U is not None
+        result = PerturbationLpNorm(
+            norm=self.norm, eps=0 if box else convert(self.eps),
+            x_L=convert(self.x_L), x_U=convert(self.x_U),
+            eps_min=convert(self.eps_min), rearrange_constraints=self.rearrange_constraints,
+            no_return_inf=self.no_return_inf, timer=self.timer)
+        result.use_grad = self.use_grad
+        return result
+
     def get_input_bounds(self, x, A):
         if self.sparse:
             if self.x_L_sparse.shape[-1] == A.shape[-1]:
@@ -209,6 +236,34 @@ class PerturbationLpNorm(Perturbation):
             return self.constraints_sparse
         else:
             return self.constraints
+
+    def per_sample_radius(self, batch_size, ndim):
+        """Return each sample's finite-p radius, shaped for a batch-first result.
+
+        A finite-p ball has one radius per sample: ``eps`` is a scalar shared
+        by all samples, or a tensor with one scalar per sample. A scalar is
+        returned unchanged (a one-element tensor as ``ndim`` ones, keeping its
+        dtype promotion). Per-sample radii are reshaped to
+        ``[batch_size, 1, ...]`` of rank ``ndim``, so they scale result rows
+        rather than specifications or features.
+
+        Args:
+            batch_size: Input batch size, including for shared coefficients.
+            ndim: Rank of the result the radius multiplies.
+
+        Raises:
+            ValueError: ``eps`` is neither a scalar nor one scalar per sample.
+        """
+        eps = self.eps
+        if not isinstance(eps, torch.Tensor) or eps.ndim == 0:
+            return eps
+        if eps.numel() == 1:
+            # A tensor radius keeps its tensor dtype-promotion behavior.
+            return eps.reshape((1,) * ndim)
+        if eps.shape[0] != batch_size or eps.numel() != batch_size:
+            raise ValueError(
+                'Finite-p radii must be scalar or contain one scalar per sample')
+        return eps.reshape(batch_size, *((1,) * (ndim - 1)))
 
     def concretize_matrix(self, x, A, sign, constraints=None):
         if not isinstance(A, eyeC):
@@ -236,10 +291,11 @@ class PerturbationLpNorm(Perturbation):
         else:
             x = x.reshape(x.shape[0], -1, 1)
             if not isinstance(A, eyeC):
-                deviation = A.norm(self.dual_norm, -1) * self.eps
+                norms = A.norm(self.dual_norm, -1)
+                deviation = norms * self.per_sample_radius(x.shape[0], norms.ndim)
                 bound = A.matmul(x) + sign * deviation.unsqueeze(-1)
             else:
-                bound = x + sign * self.eps
+                bound = x + sign * self.per_sample_radius(x.shape[0], x.ndim)
         bound = bound.squeeze(-1)
         return bound
 
@@ -270,19 +326,26 @@ class PerturbationLpNorm(Perturbation):
                 matrix = patches_to_matrix(
                     A.patches, input_shape, A.stride, A.padding, A.output_shape,
                     A.unstable_idx)
-                deviation = matrix.norm(p=self.dual_norm, dim=(-3,-2,-1)) * self.eps
+                norms = matrix.norm(p=self.dual_norm, dim=(-3,-2,-1))
+                deviation = norms * self.per_sample_radius(x.shape[0], norms.ndim)
                 bound = torch.einsum('bschw,bchw->bs', matrix, x) + sign * deviation
                 if A.unstable_idx is None:
                     bound = bound.view(matrix.size(0), A.patches.size(0),
                                        A.patches.size(2), A.patches.size(3))
             else:
-                bound = x + sign * self.eps
+                bound = x + sign * self.per_sample_radius(x.shape[0], x.ndim)
             return bound
 
     def concretize(self, x, A, sign=-1, constraints=None, aux=None):
         """Concretize matrix- or patch-form coefficients over the Lp set."""
         if A is None:
             return None
+        if not torch.is_grad_enabled() and isinstance(x, torch.Tensor):
+            # A center can still require grad without autograd, e.g. as a view
+            # of a trainable weight. torch.matmul then folds the batch axes of
+            # A into one matrix, copying all of a non-contiguous A, instead of
+            # a batched product of the same value.
+            x = x.detach()
         if isinstance(A, eyeC) or isinstance(A, torch.Tensor):
             ret = self.concretize_matrix(x, A, sign, constraints)
         elif isinstance(A, Patches):
@@ -497,6 +560,27 @@ class PerturbationLinear(Perturbation):
         else:
             self.x_L = x_L
             self.x_U = x_U
+
+    def _copy_with_converted_inputs(self, convert):
+        """Copy the affine specification with ``Tensor.to`` conversions.
+
+        Output intervals, affine coefficients, and latent-box endpoints use
+        the requested device and dtype together. Conversion preserves autograd
+        connections and repeated references to the same tensor object.
+        """
+        converted = copy.copy(self)
+        # The memo preserves shared coefficients, e.g. lower_A is upper_A for
+        # an exact affine map, even when Tensor.to allocates new storage.
+        converted_tensors = {}
+        for attr in ('x_L', 'x_U', 'lower_A', 'upper_A', 'lower_b', 'upper_b',
+                     'input_lb', 'input_ub'):
+            value = getattr(self, attr)
+            if isinstance(value, torch.Tensor):
+                key = id(value)
+                if key not in converted_tensors:
+                    converted_tensors[key] = convert(value)
+                setattr(converted, attr, converted_tensors[key])
+        return converted
 
     def concretize(self, x, A, sign=-1, aux=None):
         if A is None:

@@ -88,6 +88,18 @@ def even_integer_input_bounds(device=None, dtype=None):
     return input_lb, input_ub
 
 
+@pytest.mark.parametrize('exponent', [4, 6])
+def test_even_power_unbounded_interval_has_zero_lower_bound(exponent):
+    center = torch.zeros(1, 1, dtype=torch.float64)
+    bounded_input = BoundedTensor(center, PerturbationLpNorm(
+        x_L=torch.full_like(center, -torch.inf),
+        x_U=torch.full_like(center, torch.inf)))
+    model = BoundedModule(PowModel(exponent), center)
+    lower, upper = model.compute_bounds(x=(bounded_input,), method='IBP')
+    assert torch.equal(lower, torch.zeros_like(lower))
+    assert torch.isposinf(upper).all()
+
+
 def test_odd_power_same_slope_lines_enclose_function():
     """Parallel bounds enclose an odd power on each curvature region."""
     lower = torch.tensor([[-2.], [-2.], [1.]], dtype=torch.float64)
@@ -97,7 +109,7 @@ def test_odd_power_same_slope_lines_enclose_function():
         PerturbationLpNorm(x_L=lower, x_U=upper))
     bounded_model = BoundedModule(
         PowModel(3), lower,
-        bound_opts={'activation_bound_option': 'same-slope'})
+        bound_opts={'same_slope': True})
     output_name = bounded_model.output_name[0]
     input_name = bounded_model.input_name[0]
     _, _, A = bounded_model.compute_bounds(
@@ -114,6 +126,21 @@ def test_odd_power_same_slope_lines_enclose_function():
                   + coefficients['ubias'].reshape(-1, 1))
     assert (lower_line <= values + 1e-12).all()
     assert (upper_line >= values - 1e-12).all()
+
+
+@pytest.mark.parametrize('method', ('CROWN', 'forward'))
+def test_even_power_rejects_same_slope(method):
+    """Even-power relaxations use distinct lower and upper slopes."""
+    lower = torch.tensor([[-1.]], dtype=torch.float64)
+    upper = torch.tensor([[2.]], dtype=torch.float64)
+    bounded_input = BoundedTensor(
+        torch.zeros_like(lower),
+        PerturbationLpNorm(x_L=lower, x_U=upper))
+    bounded_model = BoundedModule(
+        PowModel(2), lower, bound_opts={'same_slope': True})
+
+    with pytest.raises(OperatorCapabilityError):
+        bounded_model.compute_bounds(x=(bounded_input,), method=method)
 
 
 def true_even_integer_bounds(input_lb, input_ub, exponent):
@@ -214,22 +241,24 @@ class TestPowTableOwnership:
 
     @pytest.mark.parametrize('dtype', [torch.float32, torch.float64])
     @pytest.mark.parametrize(
-        'method,activation_bound_option',
+        'method,bound_options',
         [
-            # Cover both tangent lookup modes without forming an unrelated
-            # Cartesian product with alpha optimization.
-            pytest.param('CROWN', 'adaptive', id='crown-adaptive'),
-            pytest.param('CROWN', 'same-slope', id='crown-same-slope'),
+            # Cover both fixed relaxation families without forming an
+            # unrelated Cartesian product with alpha optimization.
+            pytest.param('CROWN', {}, id='crown-adaptive'),
             pytest.param(
-                'alpha-CROWN', 'adaptive', id='alpha-crown-adaptive'),
-            pytest.param('forward', 'adaptive', id='forward-adaptive'),
-            pytest.param('forward', 'same-slope', id='forward-same-slope'),
+                'CROWN', {'same_slope': True}, id='crown-same-slope'),
+            pytest.param(
+                'alpha-CROWN', {}, id='alpha-crown-adaptive'),
+            pytest.param('forward', {}, id='forward-adaptive'),
+            pytest.param(
+                'forward', {'same_slope': True}, id='forward-same-slope'),
         ],
     )
     def test_bounds_are_default_independent(
-            self, dtype, method, activation_bound_option):
+            self, dtype, method, bound_options):
         """Odd-power bounds are sound and independent of the global default."""
-        options = {'activation_bound_option': activation_bound_option}
+        options = dict(bound_options)
         if method == 'alpha-CROWN':
             # Two iterations include one optimizer update and one final bound.
             options['optimize_bound_args'] = {'iteration': 2}

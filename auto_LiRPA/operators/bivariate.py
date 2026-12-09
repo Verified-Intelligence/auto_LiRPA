@@ -23,6 +23,7 @@ from .base import *
 from .activation_base import BoundOptimizableActivation
 from .convex_concave import BoundSqrt
 from .clampmult import multiply_by_A_signs
+from .add_sub import _broadcast_dynamic_forward
 from ..utils import *
 
 
@@ -164,7 +165,8 @@ class BoundMul(BoundOptimizableActivation):
             pass
         if not self._is_softmax():
             self.require_finite_relaxation_bounds(x.lower, x.upper, operator='mul')
-            self.require_finite_relaxation_bounds(y.lower, y.upper, operator='mul')
+            self._require_finite_relaxation_input(
+                y.lower, y.upper, operator='mul', input_index=1)
         (alpha_l, beta_l, gamma_l,
          alpha_u, beta_u, gamma_u) = self.get_relaxation_opt(
             x.lower, x.upper, y.lower, y.upper)
@@ -257,11 +259,13 @@ class BoundMul(BoundOptimizableActivation):
             ret = self.bound_backward_constant(last_lA, last_uA, x, y, **kwargs)
         else:
             ret = self.bound_backward_both_perturbed(
-                last_lA, last_uA, x, y, **kwargs)
+                last_lA, last_uA, x, y, start_node=start_node, **kwargs)
         return ret
 
     def bound_backward_both_perturbed(self, last_lA, last_uA, x, y,
-                                      reduce_bias=True, **kwargs):
+                                      reduce_bias=True, start_node=None,
+                                      unstable_idx=None, **kwargs):
+        """Propagate bilinear bounds with matching sparse specification rows."""
         self.bound_relax(x, y)
 
         def _bound_oneside(last_A, alpha_pos, beta_pos, gamma_pos,
@@ -290,6 +294,20 @@ class BoundMul(BoundOptimizableActivation):
                     patches_padding_pos_masked=self.get_bound_opt(
                         'clampmult_patches_padding_pos_masked', False))
             elif type(last_A) == Tensor:
+                # All six bilinear coefficients share a spec axis. Full-spec
+                # rows match the matrix selection; a singleton axis broadcasts.
+                if opt and unstable_idx is not None and alpha_pos.shape[0] != 1:
+                    indices = unstable_idx
+                    if isinstance(indices, tuple):
+                        # Spatial specifications follow channel/row/column order.
+                        channels, rows, columns = indices
+                        height, width = start_node.output_shape[-2:]
+                        indices = (channels * height + rows) * width + columns
+                    (alpha_pos, beta_pos, gamma_pos,
+                     alpha_neg, beta_neg, gamma_neg) = (
+                        self.non_deter_index_select(value, index=indices, dim=0)
+                        for value in (alpha_pos, beta_pos, gamma_pos,
+                                      alpha_neg, beta_neg, gamma_neg))
                 last_A_pos, last_A_neg = last_A.clamp(min=0), last_A.clamp(max=0)
                 A_x, _ = multiply_by_A_signs(last_A, alpha_pos, alpha_neg, None, None)
                 A_y, _ = multiply_by_A_signs(last_A, beta_pos, beta_neg, None, None)
@@ -353,9 +371,24 @@ class BoundMul(BoundOptimizableActivation):
             else:
                 assert False, "When is_linear_op is True, at least one input should be constant."
         self.require_finite_relaxation_bounds(x.lower, x.upper, operator='mul')
-        self.require_finite_relaxation_bounds(y.lower, y.upper, operator='mul')
+        self._require_finite_relaxation_input(
+            y.lower, y.upper, operator='mul', input_index=1)
         return self.bound_forward_both_perturbed(dim_in, x, y)
     
+    def bound_dynamic_forward(self, x, y, max_dim=None, offset=0):
+        """Dynamic forward mode for a product with one constant operand: scales the other form."""
+        if x.lw is not None and y.lw is not None:
+            raise NotImplementedError(
+                f'bound_dynamic_forward of {self} needs one constant operand.')
+        variable, const = (y, x.lb) if x.lw is None else (x, y.lb)
+        lb = const * variable.lb
+        if variable.lw is None:
+            return LinearBound(None, lb, None, lb, tot_dim=0)
+        # Coefficients are [batch, variables, *shape]: a batched constant gets the variable axis.
+        if const.ndim == variable.lb.ndim:
+            const = const.unsqueeze(1)
+        return _broadcast_dynamic_forward(const * variable.lw, lb, variable)
+
     def bound_forward_constant(self, x, y, batched_constant):
         # x is constant
         const = x.lb
@@ -399,15 +432,16 @@ class BoundMul(BoundOptimizableActivation):
 
     @staticmethod
     def interval_propagate_constant(x, y, op=lambda x, const: x * const):
-        # x is constant
         const = x.lower
-        inp_lb = y.lower
-        inp_ub = y.upper
-        pos_mask = (const > 0).to(dtype=inp_lb.dtype)
-        neg_mask = 1. - pos_mask
-        lb = op(inp_lb, const * pos_mask) + op(inp_ub, const * neg_mask)
-        ub = op(inp_ub, const * pos_mask) + op(inp_lb, const * neg_mask)
-        return Interval(lb, ub)
+        positive = const > 0
+        lower = torch.where(positive, y.lower, y.upper)
+        upper = torch.where(positive, y.upper, y.lower)
+        # A zero multiplier annihilates infinite endpoints. Finite endpoints
+        # stay in the product so autograd sees the selected endpoint at zero.
+        zero = const == 0
+        lower = torch.where(zero & lower.isinf(), 0., lower)
+        upper = torch.where(zero & upper.isinf(), 0., upper)
+        return Interval(op(lower, const), op(upper, const))
 
     def interval_propagate(self, x, y):
         if self.is_linear_op:
@@ -501,16 +535,8 @@ class MulGrad(Module):
 class BoundDiv(Bound):
 
     def forward(self, x, y):
-        # FIXME (05/11/2022): ad-hoc implementation for layer normalization
-        if isinstance(self.inputs[1], BoundSqrt):
-            input = self.inputs[0].inputs[0]
-            x = input.forward_value
-            n = input.forward_value.shape[-1]
-
-            dev = x * (1. - 1. / n) - (x.sum(dim=-1, keepdim=True) - x) / n
-            dev_sqr = dev ** 2
-            s = (dev_sqr.sum(dim=-1, keepdim=True) - dev_sqr) / dev_sqr.clamp(min=epsilon)
-            sqrt = torch.sqrt(1. / n * (s + 1))
-            return torch.sign(dev) * (1. / sqrt)
-
+        # ONNX integer Div preserves integer dtype and truncates toward zero.
+        if not (x.is_floating_point() or x.is_complex()
+                or y.is_floating_point() or y.is_complex()):
+            return torch.div(x, y, rounding_mode='trunc')
         return x / y

@@ -106,7 +106,8 @@ class BoundMinMax(BoundOptimizableActivation):
         # See https://www.overleaf.com/read/jzgrcmqtqpcx#9dbf97 for the math behind this code.
 
         self.require_finite_relaxation_bounds(x.lower, x.upper, operator=self.op)
-        self.require_finite_relaxation_bounds(y.lower, y.upper, operator=self.op)
+        self._require_finite_relaxation_input(
+            y.lower, y.upper, operator=self.op, input_index=1)
 
         if self.output_dtype is None:
             raise RuntimeError(

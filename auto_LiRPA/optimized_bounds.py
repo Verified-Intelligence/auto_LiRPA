@@ -34,6 +34,67 @@ default_optimize_bound_args = {
     'enable_alpha_crown': True,  # Enable optimization of alpha.
     'enable_beta_crown': False,  # Enable beta split constraint.
 
+    # SDP-CROWN (auto_LiRPA/sdp). The defaults are those of sdp/settings.py; abcrown overrides
+    # them from solver.sdp-crown, whose defaults differ (e.g. lipschitz ellipsoids, adam).
+    'enable_SDP_GH_crown': False,
+    # Bound of every layer (sdp/settings.py): 'ellipsoid' or 'affine-image', the kind
+    # ('generator', 'lipschitz') and count of ellipsoids, and the scale of the affine image.
+    'sdp_mode': 'ellipsoid',
+    'sdp_ellipsoid_kind': 'generator',
+    'sdp_ellipsoid_count': 1,
+    'sdp_affine_image_layers': None,
+    'sdp_affine_image_intermediate': True,
+    'sdp_perron_iterations': 0,
+    'sdp_learn_scale': False,
+    # 'split-pdhg' or 'adam'.
+    'sdp_optimizer': 'split-pdhg',
+    # Constraints per neuron: sectors (None: the activation's default), quadratic, linear bounds.
+    'sdp_sectors': None,
+    'sdp_quadratic_bounds': 0,
+    'sdp_linear_bounds': 0,
+    # Optimizer steps of the final and of each intermediate objective, intermediate objectives
+    # per job, and rounds alternating alpha-CROWN steps with PDHG.
+    'sdp_iterations': 10000,
+    'sdp_intermediate_iterations': 2000,
+    'sdp_intermediate_batch_size': 64,
+    'sdp_alpha_rounds': 0,
+    # Drop the multipliers of an intermediate layer once its interval is final.
+    'sdp_drop_intermediate_states': False,
+    # Set by branch and bound: continue from the state an earlier call left on the nodes
+    # (needs every preactivation interval).
+    'sdp_continue': False,
+    # Spare constraint slots: a fresh call reserves them, a continuing call fills them.
+    'sdp_reserve_slots': False,
+    'sdp_refresh_slots': False,
+    # Tuning of the optimizers (sdp/settings.py: AdamSettings, SplitPDHGSettings) and of the
+    # refreshes of added ellipsoids.
+    'sdp_adam_lr': 0.01,
+    'sdp_adam_lr_softplus': 0.3,
+    'sdp_adam_lr_beta': 0.05,
+    'sdp_adam_lr_patience': 50,
+    'sdp_adam_lr_factor': 0.3,
+    'sdp_adam_min_lr': 1e-6,
+    'sdp_adam_early_stop_patience': 200,
+    'sdp_adam_refresh_interval': 100,
+    'sdp_adam_joint_lambda': 1e-2,
+    'sdp_adam_stop_margin': 1e-4,
+    'sdp_adam_width_weight': None,
+    'sdp_adam_g_form': 'free',
+    'sdp_adam_relu_upper_line': True,
+    'sdp_adam_lr_log': 0.1,
+    'sdp_adam_interval_margin': 2e-5,
+    'sdp_adam_min_lambda': 1e-3,
+    'sdp_adam_child_warmup': 10,
+    'sdp_adam_lr_scale': 0.05,
+    'sdp_adam_row_smoothing': 0.02,
+    'sdp_pdhg_initial_balance': 10.,
+    'sdp_pdhg_acceleration_interval': 5,
+    'sdp_pdhg_alpha_steps': 20,
+    'sdp_pdhg_endpoint_alpha_steps': 10,
+    'sdp_pdhg_alpha_lr': .05,
+    'sdp_ellipsoid_refreshes': 2,
+    'sdp_ellipsoid_radius_steps': 10,
+
     'apply_output_constraints_to': [],  # Enable optimization w.r.t. output constraints.
     'tighten_input_bounds': False,  # Don't tighten input bounds
     # If output constraints are activated, use only bounds computed with them.
@@ -66,6 +127,9 @@ default_optimize_bound_args = {
     # When batch size is not 1, this reduction function is applied to
     # reduce the bounds into a scalar.
     'loss_reduction_func': reduction_sum,
+    # Weight of the preactivation widths added to the alpha loss; ignored with fixed
+    # intermediate bounds, without alpha, or with SDP-CROWN.
+    'alpha_width_penalty': 0.0,
     # Criteria function of early stop.
     'stop_criterion_func': lambda x: False,
     # Learning rate decay factor during bounds optimization.
@@ -104,13 +168,26 @@ default_optimize_bound_args = {
 }
 
 
+def has_optimization_parameters(self: 'BoundedModule'):
+    """Check for enabled alpha activations or beta/output-constraint optimization."""
+    opts = self.bound_opts['optimize_bound_args']
+    has_alpha = (opts['enable_alpha_crown']
+                 and bool(self.get_enabled_alpha_activations()))
+    has_beta = opts['enable_beta_crown']
+    has_gamma = bool(opts['apply_output_constraints_to'])
+    return has_alpha or has_beta or has_gamma
+
+
 def opt_reuse(self: 'BoundedModule'):
-    for node in self.get_enabled_opt_act():
+    # Reuse state belongs only to alpha activations active for this solve.
+    for node in self.optimizable_activations:
+        node.opt_no_reuse()
+    for node in self.get_enabled_alpha_activations():
         node.opt_reuse()
 
 
 def opt_no_reuse(self: 'BoundedModule'):
-    for node in self.get_enabled_opt_act():
+    for node in self.optimizable_activations:
         node.opt_no_reuse()
 
 
@@ -487,10 +564,16 @@ def _get_optimized_bounds(
     max_time = opts['max_time']
     beta = opts['enable_beta_crown']
     alpha = opts['enable_alpha_crown']
+    sdp = opts['enable_SDP_GH_crown']
     apply_output_constraints_to = opts['apply_output_constraints_to']
     opt_choice = opts['optimizer']
     keep_best = opts['keep_best']
     fix_interm_bounds = opts['fix_interm_bounds']
+    alpha_width_penalty = float(opts.get('alpha_width_penalty', 0.0))
+    if not 0.0 <= alpha_width_penalty < float('inf'):
+        raise ValueError('alpha_width_penalty must be finite and nonnegative.')
+    if fix_interm_bounds or sdp or not alpha:
+        alpha_width_penalty = 0.0
     loss_reduction_func = opts['loss_reduction_func']
     stop_criterion_func = opts['stop_criterion_func']
     early_stop_patience = opts['early_stop_patience']
@@ -516,19 +599,78 @@ def _get_optimized_bounds(
         _validate_default_return_A_query(
             self, final_node_name, needed_A_dict)
 
-    assert alpha or beta, (
+    assert alpha or beta or sdp or bool(apply_output_constraints_to), (
         'nothing to optimize, use compute bound instead!')
+    if sdp and mixed_precision_dtype is not None:
+        raise NotImplementedError(
+            'SDP-CROWN does not support mixed-precision optimization iterations.')
 
     if C is not None:
         self.final_shape = C.size()[:2]
         self.bound_opts.update({'final_shape': self.final_shape})
+
+    if sdp and not opts.get('sdp_fixed_multipliers', False):
+        # SDP-CROWN: the SDP optimizer replaces the loop below and leaves its multipliers
+        # on the activation nodes; one pass then evaluates them. With 'sdp_fixed_multipliers'
+        # (the alpha phases) the loop runs instead, optimizing alpha with fixed multipliers.
+        from .sdp.solve import optimize
+        # Start as alpha-CROWN does: init_alpha on a fresh call; otherwise the alpha on the
+        # nodes, with a CROWN pass (no SDP-CROWN, no beta) if some interval is not given.
+        given = interm_bounds or {}
+        if opts['init_alpha']:
+            self.init_alpha(
+                x, share_alphas=opts['use_shared_alpha'], method=method, c=C,
+                final_node_name=final_node_name, interm_bounds=interm_bounds)
+        elif all(node.inputs[0].name in given for node in self.get_enabled_alpha_activations()):
+            self(*x, interm_bounds=interm_bounds)
+        else:
+            saved = dict(opts)
+            try:
+                opts.update(enable_SDP_GH_crown=False, enable_beta_crown=False)
+                self.compute_bounds(
+                    x, aux, C, method='backward', bound_upper=False, reuse_alpha=True,
+                    final_node_name=final_node_name, interm_bounds=interm_bounds,
+                    reference_bounds=reference_bounds)
+            finally:
+                opts.clear()
+                opts.update(saved)
+        fixed_bounds, tightened_bounds = optimize(
+            self, x=x, C=C, bound_side=bound_side,
+            final_node_name=final_node_name, interm_bounds=interm_bounds,
+            reference_bounds=reference_bounds, cutter=cutter, forward=forward)
+        activations = self.get_enabled_alpha_activations()
+        for node in activations:
+            node.opt_start()
+        try:
+            with torch.no_grad():
+                ret = self.compute_bounds(
+                    x, aux, C, method=method, IBP=IBP, forward=forward,
+                    bound_lower=bound_lower, bound_upper=bound_upper,
+                    reuse_ibp=reuse_ibp, return_A=return_A,
+                    final_node_name=final_node_name, average_A=average_A,
+                    # Intervals the optimizer did not bound itself.
+                    interm_bounds=fixed_bounds,
+                    # Recomputed from the multipliers; the optimizer's intervals win if tighter.
+                    reference_bounds=tightened_bounds,
+                    needed_A_dict=needed_A_dict)
+                # The merge with the reference can round one ulp outside it; clamp back, since
+                # the constraints stored on the nodes were built on the optimizer's intervals.
+                for name, (lower, upper) in tightened_bounds.items():
+                    node = self[name]
+                    node.lower = torch.maximum(node.lower, lower)
+                    node.upper = torch.minimum(node.upper, upper)
+                return ret
+        finally:
+            for node in activations:
+                node.opt_end()
+
     if opts['init_alpha']:
         # TODO: this should set up aux_reference_bounds.
         self.init_alpha(x, share_alphas=opts['use_shared_alpha'],
                         method=method, c=C, final_node_name=final_node_name,
                         interm_bounds=interm_bounds if fix_interm_bounds else None)
 
-    optimizable_activations = self.get_enabled_opt_act()
+    optimizable_activations = self.get_enabled_alpha_activations()
 
     alphas, parameters = [], []
     dense_coeffs_mask = []
@@ -799,7 +941,9 @@ def _get_optimized_bounds(
             ret_0 = ret[0].detach().clone() if bound_lower else ret[1].detach().clone()
 
             for node in optimizable_activations:
-                if node.inputs[0].lower is None and node.inputs[0].upper is None:
+                # Skip activations outside this objective's graph slice or bounded on one side.
+                if (node.inputs[0].lower is None
+                        or node.inputs[0].upper is None):
                     continue
                 new_intermediate = [node.inputs[0].lower.detach().clone(),
                                     node.inputs[0].upper.detach().clone()]
@@ -862,6 +1006,14 @@ def _get_optimized_bounds(
         else:
             assert total_loss.shape == stop_criterion.shape
             loss = (total_loss * stop_criterion.logical_not()).sum()
+
+        if alpha_width_penalty:
+            # Only the loss sees this term; the kept best bounds are the plain ones.
+            loss = loss + alpha_width_penalty * sum(
+                (node.inputs[0].upper - node.inputs[0].lower).sum()
+                for node in self.get_enabled_alpha_activations()
+                if node.inputs[0].lower is not None
+                and node.inputs[0].upper is not None)
 
         stop_criterion_final = isinstance(
             stop_criterion, torch.Tensor) and stop_criterion.all().item()
@@ -1158,7 +1310,7 @@ def init_alpha(self: 'BoundedModule', x, share_alphas=False, method='backward',
              else self[final_node_name])
     self._update_bound_ancestors(final)
 
-    optimizable_activations = self.get_enabled_opt_act()
+    optimizable_activations = self.get_enabled_alpha_activations()
     for node in optimizable_activations:
         # TODO(7/6/2023) In the future, we may need to enable alpha sharing
         # automatically by consider the size of all the optimizable nodes in the

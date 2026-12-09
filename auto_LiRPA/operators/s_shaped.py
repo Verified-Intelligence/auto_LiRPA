@@ -21,13 +21,22 @@ import torch
 from torch.nn import Module
 from torch.autograd import Function
 from .base import *
-from .activation_base import BoundOptimizableActivation
+from .activation_base import BoundOptimizableActivation, secant_slope
+from ..sdp.activation import SDPActivation
+from ..sdp.constraints.quadratic_bounds import get_tanh_quadratic_bounds, sigmoid_quadratic_bounds
+from ..sdp.constraints.sectors import (
+    area_first_minimax_sigmoid_sector_centers, area_first_minimax_tanh_sector_centers,
+    lookup_area_first_minimax_sigmoid_sector_centers,
+    lookup_area_first_minimax_tanh_sector_centers, sigmoid_sector_bounds, tanh_sector_bounds)
 
 
-class BoundSShaped(BoundOptimizableActivation):
+class BoundSShaped(SDPActivation, BoundOptimizableActivation):
     """
     Base class for computing output bounds of globally and partially s-shaped nonlinear functions
     (e.g., sigmoid, tanh, sin, cos) over given input intervals.
+
+    SDP-CROWN (SDPActivation) applies to subclasses that declare the `sdp_activation_*`
+    attributes, as BoundTanh does; other subclasses are not affected.
     """
     def __init__(self, attr=None, inputs=None, output_index=0, options=None,
                  activation=(None, None, None)):
@@ -61,8 +70,6 @@ class BoundSShaped(BoundOptimizableActivation):
         self.loose_threshold = options.get(self.activation_name, {}).get(
             'loose_threshold', None)
         self.convex_concave = None
-        self.activation_bound_option = options.get('activation_bound_option', 'adaptive')
-
         self.inflections = [0.]
         self.sigmoid_like_mask = None
 
@@ -71,6 +78,23 @@ class BoundSShaped(BoundOptimizableActivation):
         # We provide this option only to reproduce results from previous papers.
         self.disable_smoothness_enhancement = options.get(
             's_shaped_disable_smoothness_enhancement', False)
+        self.init_sdp_state()
+
+    def bound_backward(self, last_lA, last_uA, x, start_node=None,
+                       start_shape=None, reduce_bias=True, **kwargs):
+        # SDP-CROWN if an optimizer left multipliers on this node for this start node.
+        relaxed = self.sdp_bound_backward(
+            last_lA, last_uA, start_node, kwargs.get('unstable_idx', None),
+            reduce_bias)
+        if relaxed is not None:
+            return relaxed
+        return super().bound_backward(
+            last_lA, last_uA, x, start_node=start_node,
+            start_shape=start_shape, reduce_bias=reduce_bias, **kwargs)
+
+    def drop_unused_alpha(self, keep_nodes):
+        super().drop_unused_alpha(keep_nodes)
+        self.drop_unused_sdp_parameters(keep_nodes)
 
     def _ensure_precomputed(self, reference):
         """Ensure tables match the input-bound tensor's dtype and device.
@@ -105,7 +129,7 @@ class BoundSShaped(BoundOptimizableActivation):
         self.branch_mask = torch.zeros_like(lb, dtype=torch.bool)
 
     def _init_opt_parameters_impl(self, size_spec, name_start, num_params=10):
-        """Implementation of init_opt_parameters for each start_node."""
+        """Initialize adaptive tangent points for alpha-CROWN."""
         l, u = self.inputs[0].lower, self.inputs[0].upper
         shape = l.shape
         # Alpha dimension is (num_params, output_shape, batch, *shape) for the s-shaped activation function.
@@ -209,11 +233,13 @@ class BoundSShaped(BoundOptimizableActivation):
         All of the inputs should share the same shape.
         """
 
-        # divide input bound into number of steps to the inflection point (at x=0)
-        index = torch.max(
-            torch.zeros(input_bound.numel(), dtype=torch.long, device=input_bound.device),
-            (input_bound / self.step_pre).to(torch.long).reshape(-1)
-        ) + 1
+        # Restrict step counts to [0, table_size] before the int64 cast.
+        # Negative coordinates use table index 1. Positive overflow and NaN
+        # coordinates map past the table and select the caller's fallback.
+        table_size = precomputed_d.numel()
+        steps = (input_bound / self.step_pre).reshape(-1)
+        steps = torch.where(steps < table_size, steps.clamp(min=0), table_size)
+        index = steps.to(torch.long) + 1
         # If precompute range is smaller than input, tangent points will be taken from default.
         # The default value should be a guaranteed bound
         if index.max() >= precomputed_d.numel():
@@ -328,7 +354,7 @@ class BoundSShaped(BoundOptimizableActivation):
         y_l, y_u = func(lower), func(upper)
         # k_direct is the slope of the line directly connecting the two endpoints of the function inside the interval:
         # (lower, func(lower)) and (upper, func(upper)).
-        k_direct = k = (y_u - y_l) / (upper - lower).clamp(min=1e-8)
+        k_direct = k = secant_slope(lower, upper, y_l, y_u)
 
         # Fixed bounds that cannot be optimized.
         # self.mask_neg are the masks for neurons with upper bound <= 0, i.e., the whole input interval lies below 0.
@@ -546,7 +572,7 @@ class BoundSShaped(BoundOptimizableActivation):
         lb = x.lower
         ub = x.upper
         self.branch_input_domain(lb, ub)
-        if self.activation_bound_option == 'same-slope':
+        if self.get_bound_opt('same_slope', False):
             self.bound_relax_impl_same_slope(x, self.act_func, self.d_act_func)
         else:
             self._ensure_precomputed(x.lower)
@@ -584,6 +610,25 @@ class BoundPow(BoundSShaped):
             return self.exponent * (self.exponent - 1) * torch.pow(x, self.exponent - 2)
         self.d2_act_func = d2_act_func
         self._precomputed_table_key = None
+
+    def _supports_same_slope(self):
+        """Support shared slopes for a scalar positive odd-integer exponent.
+
+        The exponent is a fixed graph input prepared in ``forward_value``.
+        Positive odd powers have the mirrored convex-concave geometry used by
+        the S-shaped parallel enclosure.
+        """
+        exponent = self.inputs[1].forward_value
+        if isinstance(exponent, Tensor):
+            if exponent.numel() != 1:
+                return False
+            exponent = exponent.item()
+        try:
+            exponent = float(exponent)
+        except (TypeError, ValueError, OverflowError):
+            return False
+        return (math.isfinite(exponent) and exponent > 0
+                and exponent.is_integer() and int(exponent) % 2 == 1)
 
     def _ensure_precomputed(self, reference):
         """Create tangent tables for the current exponent and graph state."""
@@ -766,7 +811,6 @@ class BoundPow(BoundSShaped):
         y_val = self._check_exponent(y.forward_value, method='CROWN')
         self._check_noninteger_domain(
             x.lower, y_val, method='CROWN')
-
         if y_val == 1:
             # Identity: pow(x, 1) = x, bounds pass through directly.
             # Set exponent to 1 so that subsequent constraint logic (e.g., clamping)
@@ -803,7 +847,6 @@ class BoundPow(BoundSShaped):
         y_val = lower_exponent
         self._check_noninteger_domain(
             x.lower, y_val, method='forward')
-
         if y_val == 1:
             # Identity: pow(x, 1) = x, bounds pass through directly
             self.exponent = 1
@@ -859,7 +902,7 @@ class BoundPow(BoundSShaped):
             lower_slope = 0
             lower_bias = 0
 
-        upper_slope = (self.act_func(ub) - self.act_func(lb)) / (ub - lb).clamp(min=1e-8)
+        upper_slope = secant_slope(lb, ub, self.act_func(lb), self.act_func(ub))
         upper_bias = self.act_func(ub) - ub * upper_slope
         return lower_slope, lower_bias, upper_slope, upper_bias
 
@@ -891,7 +934,7 @@ class BoundPow(BoundSShaped):
         y_l, y_u = self.act_func(l), self.act_func(u)
         relax_eps = torch.max(y_l.abs(), y_u.abs()) * 1e-6 + 1e-12
 
-        upper_k = (y_u - y_l) / (u - l).clamp(min=1e-8)
+        upper_k = secant_slope(l, u, y_l, y_u)
         self.add_linear_relaxation(
             mask=None, type='upper', k=upper_k, x0=l, y0=y_l + relax_eps)
 
@@ -941,7 +984,7 @@ class BoundPow(BoundSShaped):
         f_u = self.act_func(u)
 
         # Secant slope: uses original l (well-defined even at 0)
-        k_secant = (f_u - f_l) / (u - l).clamp(min=1e-8)
+        k_secant = secant_slope(l, u, f_l, f_u)
 
         # Tangent point: alpha[0] is optimized for lA backprop, alpha[1] for uA.
         # Both entries are used as independent tangent points (like BoundSqrt).
@@ -995,7 +1038,7 @@ class BoundPow(BoundSShaped):
         f_l, f_u = self.act_func(l), self.act_func(u)
 
         # Secant slope: uses original l (well-defined even at 0)
-        k_secant = (f_u - f_l) / (u - l).clamp(min=1e-8)
+        k_secant = secant_slope(l, u, f_l, f_u)
 
         # Tangent at midpoint (using clamped lower for derivative safety)
         m = (l_tang + u) / 2
@@ -1041,8 +1084,8 @@ class BoundPow(BoundSShaped):
                 return Interval(pl, pu)
             else:
                 pl, pu = torch.min(pl, pu), torch.max(pl, pu)
-                mask = 1 - ((h_L < 0) * (h_U > 0)).to(pl.dtype)
-                return Interval(pl * mask, pu)
+                crosses_zero = (h_L < 0) & (h_U > 0)
+                return Interval(torch.where(crosses_zero, torch.zeros_like(pl), pl), pu)
         else:
             # Non-integer exponent: requires x >= 0.
             self._check_noninteger_domain(h_L, exp, method='IBP')
@@ -1080,6 +1123,21 @@ class BoundTanh(BoundSShaped):
     BoundTanh is based on the S-shaped BoundSShaped. In the meantime, it works as the
     base class for other globally S-shaped functions such as Sigmoid and Atan.
     """
+
+    # SDP-CROWN: tanh as a scalar function for SDPActivation (auto_LiRPA/sdp/activation.py);
+    # the kernels are in sdp/constraints/sectors.py and quadratic_bounds.py.
+    sdp_activation_kind = 'tanh'
+    # s sector anchors per neuron on [lower, upper], computed or tabulated
+    sdp_activation_sector_centers = staticmethod(area_first_minimax_tanh_sector_centers)
+    sdp_activation_sector_center_lookup = staticmethod(
+        lookup_area_first_minimax_tanh_sector_centers)
+    # range of the slope of tanh seen from the anchors
+    sdp_activation_sector_bounds = staticmethod(tanh_sector_bounds)
+    # k quadratic lower and upper bounds
+    sdp_activation_quadratic_bounds = staticmethod(get_tanh_quadratic_bounds)
+    # the largest slope, max |tanh'|
+    sdp_activation_lipschitz = 1.0
+
     def __init__(self, attr=None, inputs=None, output_index=0, options=None,
                  activation=('tanh', torch.tanh, dtanh)):
         super().__init__(attr, inputs, output_index, options, activation)
@@ -1087,6 +1145,9 @@ class BoundTanh(BoundSShaped):
     def _init_opt_parameters_impl(self, size_spec, name_start):
         """Implementation of init_opt_parameters for each start_node."""
         return super()._init_opt_parameters_impl(size_spec, name_start, num_params=8)
+
+    def _supports_same_slope(self):
+        return True
 
     def _same_slope_tangent_point(self, k):
         # Equivalent to atanh(sqrt(1 - k)), with stable behavior near k = 0.
@@ -1121,8 +1182,8 @@ class BoundTanhGrad(BoundOptimizableActivation):
                  activation=('tanh', dtanh, d2tanh)):
         super().__init__(attr, inputs, output_index, options)
         self.requires_input_bounds = [0]
-        # The inflection point is where d2f/dx2 = 0.
-        self.inflection_point = 0.6585026
+        # tanh'(x) changes curvature where tanh(x)^2 = 1/3.
+        self.inflection_point = math.atanh(1 / math.sqrt(3))
         self.activation_name = activation[0]
         self.func = activation[1]
         self.dfunc = activation[2]
@@ -1304,12 +1365,26 @@ class BoundTanhGrad(BoundOptimizableActivation):
             & (lower < -inflection) & (upper > -inflection))
         return central, one_sided, crossing_right, crossing_left
 
+    @staticmethod
+    def _lift_tangent_to_endpoints(k, x0, y0, lower, upper, y_l, y_u):
+        """Raise a tangent from the central concave region above both endpoints.
+
+        The tangent already upper-bounds the function in the concave region.
+        On either convex tail, line minus function is concave, so its minimum
+        is at a tail endpoint. Covering lower and upper therefore makes the
+        shifted line an upper bound throughout the interval.
+        """
+        gap = torch.maximum(
+            y_l - (k * (lower - x0) + y0),
+            y_u - (k * (upper - x0) + y0))
+        return y0 + gap.clamp(min=0)
+
     def bound_relax_impl(self, x):
         lower, upper = x.lower, x.upper
         func, dfunc = self.func, self.dfunc
         y_l, y_u = func(lower), func(upper)
         # k_direct is the slope of the line directly connect (lower, func(lower)), (upper, func(upper)).
-        k_direct = (y_u - y_l) / (upper - lower).clamp(min=1e-8)
+        k_direct = secant_slope(lower, upper, y_l, y_u)
 
         # The tangent line at the midpoint can be a good approximation
         midpoint = (lower + upper) / 2
@@ -1337,11 +1412,13 @@ class BoundTanhGrad(BoundOptimizableActivation):
         self.add_linear_relaxation(
             mask=mask_case1, type='lower', k=k_midpoint, x0=midpoint, y0=y_midpoint)
 
-        # The upper tangent point is lineraly interpolated between 0 and du,
-        # given lower ranging between -upper and du.
+        # For right-crossing intervals, -upper <= lower < inflection and
+        # 0 <= du <= inflection keep this tangent in the central concave region.
         d_mask_case2_right_upper = du * (lower + upper) / (du + upper)
         k_mask_case2_right_upper = dfunc(d_mask_case2_right_upper)
-        y_mask_case2_right_upper = func(d_mask_case2_right_upper)
+        y_mask_case2_right_upper = self._lift_tangent_to_endpoints(
+            k_mask_case2_right_upper, d_mask_case2_right_upper,
+            func(d_mask_case2_right_upper), lower, upper, y_l, y_u)
         self.add_linear_relaxation(
             mask=mask_case2_right, type='upper',
             k=k_mask_case2_right_upper, x0=d_mask_case2_right_upper, y0=y_mask_case2_right_upper)
@@ -1356,11 +1433,12 @@ class BoundTanhGrad(BoundOptimizableActivation):
             mask=torch.logical_and(mask_case2_right, dl_ >= upper), type='lower',
             k=k_direct, x0=lower, y0=y_l)
 
-        # The upper tangent point is lineraly interpolated between du_ and 0,
-        # given upper ranging between du_ and -lower.
+        # Reflection keeps the left-crossing tangent in [-inflection, 0].
         d_mask_case2_left_upper = du_ * (upper + lower) / (du_ + lower)
         k_mask_case2_left_upper = dfunc(d_mask_case2_left_upper)
-        y_mask_case2_left_upper = func(d_mask_case2_left_upper)
+        y_mask_case2_left_upper = self._lift_tangent_to_endpoints(
+            k_mask_case2_left_upper, d_mask_case2_left_upper,
+            func(d_mask_case2_left_upper), lower, upper, y_l, y_u)
         self.add_linear_relaxation(
             mask=mask_case2_left, type='upper',
             k=k_mask_case2_left_upper, x0=d_mask_case2_left_upper, y0=y_mask_case2_left_upper)
@@ -1395,6 +1473,17 @@ class BoundTanhGrad(BoundOptimizableActivation):
 
 
 class BoundSigmoid(BoundTanh):
+    sdp_activation_kind = 'sigmoid'
+    sdp_activation_sector_centers = staticmethod(
+        area_first_minimax_sigmoid_sector_centers)
+    # Sigmoid is an affine transform of tanh and shares its table.
+    sdp_activation_sector_center_lookup = staticmethod(
+        lookup_area_first_minimax_sigmoid_sector_centers)
+    sdp_activation_sector_bounds = staticmethod(sigmoid_sector_bounds)
+    sdp_activation_quadratic_bounds = staticmethod(
+        sigmoid_quadratic_bounds)
+    sdp_activation_lipschitz = 0.25
+
     def __init__(self, attr=None, inputs=None, output_index=0, options=None):
         super().__init__(attr, inputs, output_index, options,
                          activation=('sigmoid', torch.sigmoid, dsigmoid))
@@ -1432,7 +1521,8 @@ class BoundSigmoidGrad(BoundTanhGrad):
     def __init__(self, attr=None, inputs=None, output_index=0, options=None,
                  activation=('sigmoid', dsigmoid, d2sigmoid)):
         super().__init__(attr, inputs, output_index, options, activation)
-        self.inflection_point = 1.3169614
+        # sigmoid'(x) = tanh'(x/2) / 4, so its inflection points scale by two.
+        self.inflection_point = 2 * math.atanh(1 / math.sqrt(3))
 
 
 class BoundAtan(BoundTanh):
@@ -1523,7 +1613,9 @@ class BoundTan(BoundAtan):
         inverse_x = lambda: None
         inverse_x.lower = torch.tan(x.lower)
         inverse_x.upper = torch.tan(x.upper)
-        super().bound_relax(inverse_x, init=init, dim_opt=dim_opt)
+        # The period-reduced angle masks also classify the signs of tan(x).
+        # Preserve them while constructing the inverse atan relaxation.
+        super().bound_relax(inverse_x, init=False, dim_opt=dim_opt)
         # Lower slope, lower bias, upper slope and upper bias are saved to
         # self.lw, self.lb, self.uw, self.ub. We need to reverse them.
         # E.g., y = self.lw * x + self.lb, now becomes x = 1./self.lw * y - self.lb / self.lw

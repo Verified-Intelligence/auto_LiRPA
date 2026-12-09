@@ -6,6 +6,15 @@ from auto_LiRPA.operators.base import Interval
 from testcase import TestCase
 
 
+def test_reciprocal_negative_zero_lower_endpoint():
+    node = BoundReciprocal.__new__(BoundReciprocal)
+    lower = torch.tensor([-0.0, 0.0, -2.0])
+    upper = torch.tensor([2.0, 2.0, -0.0])
+    output = node.interval_propagate(Interval(lower, upper))
+    assert torch.equal(output.lower, torch.tensor([0.5, 0.5, -torch.inf]))
+    assert torch.equal(output.upper, torch.tensor([torch.inf, torch.inf, -0.5]))
+
+
 class TestReciprocal(TestCase):
 
     def test_interval_propagate_across_zero(self):

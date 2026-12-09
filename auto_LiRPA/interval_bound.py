@@ -78,38 +78,33 @@ def _initialize_root_interval(self: 'BoundedModule', node, value):
 
     lower, upper = node.linear.lower, node.linear.upper
     state = None
-    if type(node) is BoundInput:
-        # LiRPA keeps finite-p and L0 geometry in the perturbation object, but
-        # ordinary box IBP still needs sound elementwise root bounds.
-        if (isinstance(perturbation, PerturbationLpNorm)
-                and perturbation.norm != torch.inf):
-            eps = perturbation.eps
-            if isinstance(eps, torch.Tensor) and eps.ndim < value.ndim:
-                # Batched radii omit trailing input dimensions.
-                eps = eps.reshape(
-                    *eps.shape, *((1,) * (value.ndim - eps.ndim)))
-            lower = value - eps
-            upper = value + eps
-            if perturbation.x_L is not None:
-                lower = torch.maximum(lower, perturbation.x_L)
-            if perturbation.x_U is not None:
-                upper = torch.minimum(upper, perturbation.x_U)
-            if perturbation.norm >= 1:
-                state_perturbation = perturbation
-                if (isinstance(perturbation.eps, torch.Tensor)
-                        and perturbation.eps.ndim == 1
-                        and value.ndim > 0
-                        and perturbation.eps.shape[0] == value.shape[0]):
-                    # Structured affine bounds use one radius per batch row.
-                    state_perturbation = copy.copy(perturbation)
-                    state_perturbation.eps = perturbation.eps.unsqueeze(-1)
-                state = value, state_perturbation
-        elif isinstance(perturbation, PerturbationL0Norm):
-            lower = (torch.zeros_like(value) if perturbation.x_L is None
-                     else perturbation.x_L)
-            upper = (torch.ones_like(value) if perturbation.x_U is None
-                     else perturbation.x_U)
-            state = value, perturbation
+    if (isinstance(perturbation, PerturbationLpNorm)
+            and perturbation.norm != torch.inf):
+        # Every root supplies a coordinate-enclosing box. Model inputs also
+        # retain norm geometry for the supported structured affine consumers.
+        batch_size = value.shape[0] if value.ndim else 1
+        eps = perturbation.per_sample_radius(batch_size, value.ndim)
+        lower = value - eps
+        upper = value + eps
+        if perturbation.x_L is not None:
+            lower = torch.maximum(lower, perturbation.x_L)
+        if perturbation.x_U is not None:
+            upper = torch.minimum(upper, perturbation.x_U)
+        if type(node) is BoundInput and perturbation.norm >= 1:
+            state_perturbation = perturbation
+            if (isinstance(perturbation.eps, torch.Tensor)
+                    and perturbation.eps.numel() > 1):
+                # Structured affine bounds use one radius per batch row.
+                state_perturbation = copy.copy(perturbation)
+                state_perturbation.eps = perturbation.per_sample_radius(
+                    batch_size, 2)
+            state = value, state_perturbation
+    elif type(node) is BoundInput and isinstance(perturbation, PerturbationL0Norm):
+        lower = (torch.zeros_like(value) if perturbation.x_L is None
+                 else perturbation.x_L)
+        upper = (torch.ones_like(value) if perturbation.x_U is None
+                 else perturbation.x_U)
+        state = value, perturbation
 
     interval = Interval(lower, upper)
     if state is not None:
@@ -121,6 +116,7 @@ def IBP_general(self: 'BoundedModule', node=None, C=None,
                 delete_bounds_after_use=False, recompute=False):
 
     input_perturbation_states = self._ibp_input_perturbation_states
+    policy = self.relaxation_policy
 
     logger.debug('IBP for %s', node)
 
@@ -160,7 +156,8 @@ def IBP_general(self: 'BoundedModule', node=None, C=None,
                 self.IBP_general(
                     n, delete_bounds_after_use=delete_bounds_after_use)
                 to_be_deleted_bounds.append(n)
-        inp = [Interval(n_pre.lower, n_pre.upper) for n_pre in node.inputs]
+        inp = (policy.input_intervals(node) if policy is not None else
+               [Interval(n_pre.lower, n_pre.upper) for n_pre in node.inputs])
         input_states = [
             input_perturbation_states.get(n_pre)
             for n_pre in node.inputs]
@@ -168,15 +165,16 @@ def IBP_general(self: 'BoundedModule', node=None, C=None,
                 and not node.is_input_perturbed(1)):
             # merge the last BoundLinear node with the specification, available
             # when weights of this layer are not perturbed
-            ret = _widen_nan_bounds(
-                node, _interval_propagate(
-                    node, inp, input_states, C=C))
+            bounds = (policy.interval_propagate(self, node, inp, input_states, C=C)
+                      if policy is not None else _interval_propagate(node, inp, input_states, C=C))
+            ret = _widen_nan_bounds(node, bounds)
             _delete_unused_bounds(to_be_deleted_bounds)
             return ret
 
         # Compute this node's box bounds first. Linear and Conv may consume a
         # preserved input perturbation state here instead of using box IBP.
-        bounds = _interval_propagate(node, inp, input_states)
+        bounds = (policy.interval_propagate(self, node, inp, input_states)
+                  if policy is not None else _interval_propagate(node, inp, input_states))
 
         # Independently determine whether that state remains valid after this
         # operator and should be made available to downstream nodes.
@@ -186,6 +184,8 @@ def IBP_general(self: 'BoundedModule', node=None, C=None,
         if propagate_state is not None:
             state = propagate_state(inp, input_states)
 
+        if policy is not None:
+            policy.keep_gap(node, bounds)
         bounds = _widen_nan_bounds(node, bounds)
         if state is None:
             input_perturbation_states.pop(node, None)
@@ -198,7 +198,8 @@ def IBP_general(self: 'BoundedModule', node=None, C=None,
         _delete_unused_bounds(to_be_deleted_bounds)
         state = input_perturbation_states.get(node)
         if state is None:
-            result = BoundLinear._bound_box(
+            box = policy.bound_box if policy is not None else BoundLinear._bound_box
+            result = box(
                 Interval(node.lower, node.upper), C)
         else:
             center, perturbation = state
@@ -297,6 +298,14 @@ def check_IBP_intermediate(self: 'BoundedModule', node):
         self._ibp_input_perturbation_states.pop(node, None)
         return True
 
+    if (isinstance(node, (BoundReshape, BoundUnsqueeze, BoundSqueeze,
+                          BoundFlatten, BoundExpand))
+            and self.return_A and self.needed_A_dict
+            and node.name in self.needed_A_dict):
+        # A requested affine representation requires a backward pass
+        # starting from this shape node.
+        return False
+
     # Use IBP if node.ibp_intermediate == True (for nodes such as ReLU)
     nodes = []
     while (not node.is_lower_bound_current() or not node.is_upper_bound_current()):
@@ -336,7 +345,7 @@ def check_IBP_first_linear(self: 'BoundedModule', node):
         intermediate_beta_enabled_layers = []
 
     if (node.name not in self.needed_A_dict.keys()
-            and (type(node) == BoundLinear
+            and (type(node) == self.bound_class(BoundLinear)
                 or type(node) == BoundConv
                 and node.name not in intermediate_beta_enabled_layers)):
         if type(node.inputs[0]) == BoundInput:
@@ -355,7 +364,7 @@ def compare_with_IBP(self, node, lower, upper, C=None):
         node, C=C, delete_bounds_after_use=True, recompute=True)
     lower_ibp, upper_ibp = interval.lower, interval.upper
     if lower is not None:
-        lower = torch.max(lower, lower_ibp)
+        lower = torch.fmax(lower, lower_ibp)
     if upper is not None:
-        upper = torch.min(upper, upper_ibp)
+        upper = torch.fmin(upper, upper_ibp)
     return lower, upper

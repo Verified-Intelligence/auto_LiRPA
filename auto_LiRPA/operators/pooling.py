@@ -77,7 +77,8 @@ class BoundMaxPool(BoundOptimizableActivation):
 
     def bound_backward(self, last_lA, last_uA, x, start_node=None,
                        unstable_idx=None, **kwargs):
-        self.require_finite_relaxation_bounds(x.lower, x.upper, operator='max_pool')
+        self._require_finite_relaxation_input(
+            x.lower, x.upper, operator='max_pool', input_index=None)
         # self.padding is a tuple of two elements: (height dimension padding, width dimension padding).
         paddings = tuple((self.padding[0], self.padding[0], self.padding[1], self.padding[1]))
 
@@ -376,7 +377,8 @@ class BoundMaxPool(BoundOptimizableActivation):
         return LinearBound(lw, lb, uw, ub)
 
     def bound_relax(self, x, init=False, dim_opt=None):
-        self.require_finite_relaxation_bounds(x.lower, x.upper, operator='max_pool')
+        self._require_finite_relaxation_input(
+            x.lower, x.upper, operator='max_pool', input_index=None)
         if init:
             self.init_linear_relaxation(x, dim_opt)
 

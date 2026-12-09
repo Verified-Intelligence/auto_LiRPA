@@ -19,6 +19,7 @@ classifiers = [
 dependencies = [
     "torch>=2.0.0,<2.12.0",
     "numpy>=2.0.0",
+    "scipy>=1.8",  # SDP-CROWN conic solvers and sparse spectral norms
     "packaging>=20.0",
     "tqdm>=4.67.3",
     "graphviz>=0.21",
@@ -33,3 +34,6 @@ version = { attr = "auto_LiRPA.__version__" }
 
 [tool.setuptools.packages.find]
 include = ["auto_LiRPA*"]
+
+[tool.setuptools.package-data]
+auto_LiRPA = ["sdp/constraints/assets/*.bin"]

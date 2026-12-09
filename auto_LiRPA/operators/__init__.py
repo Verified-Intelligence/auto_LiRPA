@@ -20,6 +20,7 @@ from .convolution import *
 from .pooling import *
 from .activation_base import *
 from .activations import *
+from .hardtanh import *
 from .s_shaped import *
 from .relu import *
 from .bivariate import *

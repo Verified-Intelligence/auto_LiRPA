@@ -21,7 +21,7 @@ from typing import Tuple, List
 from .activation_base import BoundOptimizableActivation
 from .base import *
 from .bivariate import BoundMul, MulHelper
-from .leaf import BoundParams, BoundBuffers
+from .leaf import BoundInput, BoundParams, BoundBuffers
 from ..patches import Patches, inplace_unfold
 from .solver_utils import grb
 from .clampmult import multiply_by_A_signs
@@ -525,10 +525,10 @@ class BoundLinear(BoundOptimizableActivation):
                                    x, y, reduce_bias=True, **kwargs):
         # FIXME This is nonlinear. Move to `bivariate.py`.
 
-        self.require_finite_relaxation_bounds(
-            input_lb[0], input_ub[0], operator='linear')
-        self.require_finite_relaxation_bounds(
-            input_lb[1], input_ub[1], operator='linear')
+        self._require_finite_relaxation_input(
+            input_lb[0], input_ub[0], operator='linear', input_index=None)
+        self._require_finite_relaxation_input(
+            input_lb[1], input_ub[1], operator='linear', input_index=None)
 
         # Note: x and y are not tranposed or scaled, and we should avoid using them directly.
         # Use input_lb and input_ub instead.
@@ -639,8 +639,10 @@ class BoundLinear(BoundOptimizableActivation):
         if isinstance(perturbation, PerturbationLpNorm):
             dual_norm = np.float64(1.0) / (
                 1 - 1.0 / perturbation.norm)
+            # A sample radius spans every row and output coordinate of its result.
+            eps = perturbation.per_sample_radius(center.shape[0], center.ndim)
             deviation = (
-                weight.norm(dual_norm, dim=-1) * perturbation.eps)
+                weight.norm(dual_norm, dim=-1) * eps)
         elif isinstance(perturbation, PerturbationL0Norm):
             k = int(perturbation.eps)
             deviation = torch.topk(
@@ -664,6 +666,9 @@ class BoundLinear(BoundOptimizableActivation):
         return (
             weight_pos.matmul(lower) + weight_neg.matmul(upper),
             weight_pos.matmul(upper) + weight_neg.matmul(lower))
+
+    # Subclasses must explicitly opt in to overriding box arithmetic.
+    use_bound_box = False
 
     def interval_propagate(self, *v, C=None, w=None):
         has_bias = self is not None and len(v) == 3
@@ -709,7 +714,8 @@ class BoundLinear(BoundOptimizableActivation):
                     lb = C.matmul(lb) if not isinstance(lb, float) else lb
                     ub = C.matmul(ub) if not isinstance(ub, float) else ub
 
-        return BoundLinear._bound_box(v[0], w, lb, ub)
+        box = self._bound_box if self is not None and self.use_bound_box else BoundLinear._bound_box
+        return box(v[0], w, lb, ub)
 
     def _bound_from_input_perturbation_state(
             self, *v, state, C=None, w=None):
@@ -803,14 +809,21 @@ class BoundLinear(BoundOptimizableActivation):
 
             return Interval(lower, upper)
         elif weight_perturbation.norm == 2:
-            # This eps is actually the epsilon per row, as only one row is involved for each output element.
+            # Shared weights use row radii; model-input matrices use batch radii.
             eps = weight_perturbation.eps
-            # Input data and weight are Linf perturbed (with upper and lower bounds).
             h_L, h_U = v[0].lower, v[0].upper
-            # First, handle non-perturbed weight with Linf perturbed data.
+            # The norm formula uses the nominal weight; root intervals enclose
+            # all its coordinates independently.
+            weight_center = self.inputs[1].forward_value
+            if not self.transB:
+                weight_center = weight_center.transpose(-1, -2)
             center, deviation = BoundLinear._propagate_Linf(
-                v[0], v[1].lower)
-            # Compute the maximal L2 norm of data. Size is [batch, 1].
+                v[0], weight_center)
+            if type(self.inputs[1]) is BoundInput:
+                # A model-input matrix has one radius per model batch.
+                eps = weight_perturbation.per_sample_radius(
+                    weight_center.shape[0], center.ndim)
+            # Each output row uses the largest data-vector L2 norm in its box.
             max_l2 = torch.max(h_L.abs(), h_U.abs()).norm(2, dim=-1).unsqueeze(-1)
             # Add the L2 eps to bounds.
             lb, ub = center - deviation - max_l2 * eps, center + deviation + max_l2 * eps
@@ -926,8 +939,10 @@ class BoundLinear(BoundOptimizableActivation):
         # Then we can use the bound_forward_mul function to compute the bounds
         # for element-wise multiplication and sum over the last dimension.
         # The result will have shape (B, s_k, s_{k-1}, ..., s_1, m, p)
-        self.require_finite_relaxation_bounds(x.lower, x.upper, operator='linear')
-        self.require_finite_relaxation_bounds(y.lower, y.upper, operator='linear')
+        self._require_finite_relaxation_input(
+            x.lower, x.upper, operator='linear', input_index=None)
+        self._require_finite_relaxation_input(
+            y.lower, y.upper, operator='linear', input_index=None)
         x_unsqueeze = LinearBound(
             x.lw.unsqueeze(-2), x.lb.unsqueeze(-2),
             x.uw.unsqueeze(-2), x.ub.unsqueeze(-2),

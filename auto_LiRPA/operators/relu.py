@@ -27,6 +27,9 @@ from .clampmult import multiply_by_A_signs
 from .activation_base import BoundActivation, BoundOptimizableActivation
 from .solver_utils import grb
 from ..utils import unravel_index, prod
+from ..sdp.activation import SDPActivation
+from ..sdp.constraints.quadratic_bounds import relu_triangle_lines
+from ..sdp.constraints.sectors import relu_sector_bounds, relu_sector_centers
 
 
 class BoundTwoPieceLinear(BoundOptimizableActivation):
@@ -39,7 +42,6 @@ class BoundTwoPieceLinear(BoundOptimizableActivation):
         self.options = options
         self.ibp_intermediate = True
         self.splittable = True
-        self.relu_options = options.get('activation_bound_option', 'adaptive')
         self.use_sparse_spec_alpha = options.get('sparse_spec_alpha', False)
         self.use_sparse_features_alpha = options.get('sparse_features_alpha', False)
         self.alpha_lookup_idx = self.alpha_indices = None
@@ -57,7 +59,9 @@ class BoundTwoPieceLinear(BoundOptimizableActivation):
         batch_size = ref.size(0)
         self.alpha = OrderedDict()
         self.alpha_lookup_idx = OrderedDict()  # For alpha with sparse spec dimention.
-        self.alpha_indices = None  # indices of non-zero alphas.
+        # Coordinate arrays select neurons unstable in at least one batch item;
+        # None keeps the full activation layout.
+        self.alpha_indices = None
         verbosity = self.options.get('verbosity', 0)
         network_shared = self.options['optimize_bound_args']['use_shared_alpha'] == 'network'
         alpha_size = 1 if network_shared else self.alpha_size
@@ -266,14 +270,13 @@ class BoundTwoPieceLinear(BoundOptimizableActivation):
         Input bounds and propagation caches follow the module's call lifecycle.
         """
         saved = (self.alpha, self.alpha_lookup_idx, self.alpha_indices,
-                 self.opt_stage, self.patch_size, self.relu_options, self.cut_used)
+                 self.opt_stage, self.patch_size, self.cut_used)
         try:
             self.alpha = OrderedDict()
             self.alpha_lookup_idx = OrderedDict()
             self.alpha_indices = None
             self.opt_stage = None
             self.patch_size = {}
-            self.relu_options = 'same-slope'
             self.cut_used = False
             if slope is not None:
                 self.alpha[self.SHARED_ALPHA_KEY] = slope[None, None]
@@ -282,7 +285,7 @@ class BoundTwoPieceLinear(BoundOptimizableActivation):
             yield
         finally:
             (self.alpha, self.alpha_lookup_idx, self.alpha_indices,
-             self.opt_stage, self.patch_size, self.relu_options, self.cut_used) = saved
+             self.opt_stage, self.patch_size, self.cut_used) = saved
 
     def reconstruct_full_alpha(self, sparse_alpha, full_alpha_shape, alpha_indices):
         full_alpha = torch.zeros(full_alpha_shape, dtype=sparse_alpha.dtype, device=sparse_alpha.device)
@@ -324,12 +327,13 @@ class BoundTwoPieceLinear(BoundOptimizableActivation):
             if last_A is None:
                 return None, 0
             # Obtain the new linear relaxation coefficients based on the signs in last_A.
-            same_slope = True if self.relu_options == "same-slope" else False
+            # Both slopes have been zero-padded by maybe_unfold_patches, so
+            # their products already vanish on padding cells. Cut propagation
+            # bypasses this helper and retains its own masking guarantees.
             _A, _bias = multiply_by_A_signs(
                 last_A, d_pos, d_neg, b_pos, b_neg, reduce_bias=reduce_bias,
-                same_slope=same_slope,
-                patches_padding_pos_masked=self.get_bound_opt(
-                    'clampmult_patches_padding_pos_masked', False))
+                same_slope=self.get_bound_opt('same_slope', False),
+                patches_padding_pos_masked=True)
             if isinstance(last_A, Patches):
                 # Save the patch size, which will be used in init_alpha() to determine the number of optimizable parameters.
                 A_prod = _A.patches
@@ -375,8 +379,8 @@ class BoundTwoPieceLinear(BoundOptimizableActivation):
         # patches mode lb_lower_d after unfold: unstable, batch, in_C, H, W
         lb_lower_d = maybe_unfold_patches(lb_lower_d, last_lA, alpha_lookup_idx=alpha_lookup_idx)
         lb_upper_d = maybe_unfold_patches(lb_upper_d, last_lA, alpha_lookup_idx=alpha_lookup_idx)
-        # ub_upper_b and lb_upper_b can also be optimizable variables, just like ub/lb_upper/lower_d.
-        # This is only possible when alpha is optimized in the "same-slope" setting, where we move the linear upper bound together with the lower bound.
+        # With the same-slope constraint, the optimized lower slope also
+        # determines the upper line and its bias.
         ub_upper_b = maybe_unfold_patches(ub_upper_b, last_lA, alpha_lookup_idx=alpha_lookup_idx)
         lb_upper_b = maybe_unfold_patches(lb_upper_b, last_lA, alpha_lookup_idx=alpha_lookup_idx)
 
@@ -474,14 +478,77 @@ class BoundTwoPieceLinear(BoundOptimizableActivation):
             self.alpha_indices = None
 
 
-class BoundRelu(BoundTwoPieceLinear):
+class BoundRelu(SDPActivation, BoundTwoPieceLinear):
+
+    # SDP-CROWN: ReLU as a scalar function for SDPActivation (auto_LiRPA/sdp/activation.py);
+    # its kernels are closed forms in sdp/constraints/sectors.py and quadratic_bounds.py.
+    sdp_activation_kind = 'relu'
+    # up to three sector anchors per neuron on [lower, upper]: 0, u and l
+    sdp_activation_sector_centers = staticmethod(relu_sector_centers)
+    # range of the slope of ReLU seen from them
+    sdp_activation_sector_bounds = staticmethod(relu_sector_bounds)
+    # the lower side y >= z of the triangle and the chord (y >= 0 is the range pair)
+    sdp_activation_line_pairs = staticmethod(relu_triangle_lines)
+    # the largest slope, max |relu'|
+    sdp_activation_lipschitz = 1.0
+    # one sector, at zero: the constraint y (y - z) <= 0 of SDP-CROWN
+    sdp_default_sector_count = 1
+    # relu_sector_bounds rounds its slopes outward itself
+    sdp_sector_slope_allowance = 0
+    # No CROWN pair: every y >= alpha z combines the triangle's lower sides; the upper is the chord.
+    sdp_crown_pair = False
+    # No spare BaB slots: the lower sides hold on any interval and sdp_refine moves the chord.
+    sdp_slot_pairs = 0
+    sdp_slot_sectors = 0
+
+    def sdp_supported(self):
+        """Plain ReLU; a leaky ReLU is not supported."""
+        return self.leaky_alpha == 0 and super().sdp_supported()
+
+    @staticmethod
+    def _sdp_interval(lower, upper):
+        """The interval as it is: the closed forms of ReLU hold on an empty one too."""
+        return lower.detach(), upper.detach()
+
     def __init__(self, attr=None, inputs=None, output_index=0, options=None):
         super().__init__(attr, inputs, output_index, options)
+        self.lower_bound_init = self.options.get('relu', {}).get(
+            'lower_bound_init', 'adaptive')
+        if self.lower_bound_init not in {'adaptive', 'zero-lb', 'one-lb'}:
+            raise ValueError(
+                'relu.lower_bound_init must be one of adaptive, zero-lb, '
+                'or one-lb')
         if attr is None:
             attr = {}
         self.leaky_alpha = attr.get('alpha', 0)
+        if not 0 <= self.leaky_alpha < float('inf'):
+            raise OperatorCapabilityError(
+                type(self).__name__,
+                'LeakyReLU requires a finite nonnegative negative_slope')
         self.alpha_size = 2
         # Alpha dimension is (2, output_shape, batch, *shape) for ReLU.
+        self.init_sdp_state()
+
+    def bound_backward(self, last_lA, last_uA, x=None, start_node=None,
+                       unstable_idx=None, reduce_bias=True, **kwargs):
+        # SDP-CROWN if an optimizer left multipliers on this node for this start node.
+        relaxed = self.sdp_bound_backward(
+            last_lA, last_uA, start_node, unstable_idx, reduce_bias)
+        if relaxed is not None:
+            return relaxed
+        return super().bound_backward(
+            last_lA, last_uA, x=x, start_node=start_node,
+            unstable_idx=unstable_idx, reduce_bias=reduce_bias, **kwargs)
+
+    def drop_unused_alpha(self, keep_nodes):
+        super().drop_unused_alpha(keep_nodes)
+        self.drop_unused_sdp_parameters(keep_nodes)
+
+    def _require_convex_relaxation(self):
+        if self.leaky_alpha > 1:
+            raise OperatorCapabilityError(
+                type(self).__name__,
+                'LeakyReLU affine bounds require negative_slope <= 1')
 
     def get_unstable_idx(self):
         self.alpha_indices = torch.logical_and(
@@ -500,18 +567,24 @@ class BoundRelu(BoundTwoPieceLinear):
         else:
             return F.relu(x)
 
+    def _supports_same_slope(self):
+        return True
+
+    def _supports_optimized_same_slope(self):
+        return True
+
     def _relu_lower_bound_init(self, upper_k):
         """Return the initial lower bound without relaxation."""
-        if self.relu_options == "same-slope":
+        if self.get_bound_opt('same_slope', False):
             # the same slope for upper and lower
             lower_k = upper_k
-        elif self.relu_options == "zero-lb":
+        elif self.lower_bound_init == "zero-lb":
             # Always use slope 0 as lower bound. Any value between 0 and 1 is a valid lower bound for CROWN
             lower_k = torch.zeros_like(upper_k)
             lower_k = (upper_k >= 1.0).to(upper_k)
             if self.leaky_alpha > 0:
                 lower_k += (upper_k < 1.0).to(upper_k) * self.leaky_alpha
-        elif self.relu_options == "one-lb":
+        elif self.lower_bound_init == "one-lb":
             # Always use slope 1 as lower bound
             lower_k = ((upper_k > self.leaky_alpha).to(upper_k)
                        + (upper_k <= self.leaky_alpha).to(upper_k)
@@ -521,26 +594,33 @@ class BoundRelu(BoundTwoPieceLinear):
             if self.leaky_alpha == 0:
                 lower_k = (upper_k > 0.5).to(upper_k)
             else:
-                # FIXME this may not be optimal for leaky relu
-                lower_k = ((upper_k > 0.5).to(upper_k)
-                           + (upper_k <= 0.5).to(upper_k) * self.leaky_alpha)
+                # Normalize the secant between branch slopes a and 1. The
+                # midpoint selects the smaller-area lower line and is exact
+                # on intervals confined to either linear branch.
+                midpoint = (1 + self.leaky_alpha) / 2
+                lower_k = ((upper_k > midpoint).to(upper_k)
+                           + (upper_k <= midpoint).to(upper_k) * self.leaky_alpha)
         return lower_k
 
     def _relu_upper_opt_same_slope(self, lb_lower_d, ub_lower_d, upper_d, lower, upper):
-        """
-        When "same-slope" option is enabled in CROWN-Optimized method, lower_d is get directly
-        from the optimizable paramters, so we force upper_d to be same as lower_d.
+        """Construct upper bounds from optimized same-slope parameters.
 
-        We want the same-slope upper bound to be as tight as possible, so it should pass one of the
-        vertices of the triangular convex hull of ReLU.
+        Alpha-CROWN directly optimizes ``lb_lower_d`` and ``ub_lower_d`` as
+        lower-bound slopes for the two propagation directions. The same-slope
+        constraint uses each optimized slope for its corresponding upper line.
 
-        upper_d is the slopes of the upper bounds compputed with normal triangle relaxation.
-        For a single element:
-        - lb_lower_d > upper_d => The same-slope upper bound should pass through the left endpoint of relu;
-        - lb_lower_d < upper_d => The same-slope upper bound should pass through the right endpoint of relu.
+        The tight upper line with a fixed slope passes through one endpoint of
+        the triangular ReLU/LeakyReLU convex hull. ``upper_d`` is the secant slope:
+
+        * An optimized slope greater than or equal to ``upper_d`` selects the
+          left endpoint.
+        * An optimized slope below ``upper_d`` selects the right endpoint.
         """
-        lower_y = F.relu(lower)
-        upper_y = F.relu(upper)
+        if self.leaky_alpha > 0:
+            lower_y = F.leaky_relu(lower, negative_slope=self.leaky_alpha)
+            upper_y = F.leaky_relu(upper, negative_slope=self.leaky_alpha)
+        else:
+            lower_y, upper_y = F.relu(lower), F.relu(upper)
 
         if lb_lower_d is None:
             lb_upper_d = lb_upper_b = None
@@ -563,6 +643,7 @@ class BoundRelu(BoundTwoPieceLinear):
         return lb_upper_d, lb_upper_b, ub_upper_d, ub_upper_b
 
     def _forward_relaxation(self, x):
+        self._require_convex_relaxation()
         self.require_finite_relaxation_bounds(x.lower, x.upper, operator='relu')
         self._init_masks(x)
         self.mask_pos = self.mask_pos.to(x.lower)
@@ -574,21 +655,38 @@ class BoundRelu(BoundTwoPieceLinear):
         self.ub = self.mask_both * upper_b
 
         if self.opt_stage in ['opt', 'reuse']:
-            # Each actual alpha in the forward mode has shape (batch_size, *relu_node_shape].
-            # But self.alpha has shape (2, output_shape, batch_size, *relu_node_shape]
-            # and we do not need its first two dimensions.
+            # Forward alpha uses [bound_side, 1, batch, *alpha_shape].
+            # The first side and sole specification supply the forward slope.
             lower_k = self.alpha['_forward'][0, 0]
+            if self.alpha_indices is not None:
+                # Sparse alpha stores only unstable neurons; the masks below
+                # consume slopes over the full activation shape.
+                lower_k = self.reconstruct_full_alpha(
+                    lower_k.unsqueeze(0), (1, *x.lower.shape),
+                    self.alpha_indices)[0]
         else:
             lower_k = self._relu_lower_bound_init(upper_k)
 
-        # NOTE #FIXME Saved for initialization bounds for optimization.
-        # In the backward mode, same-slope bounds are used.
-        # But here it is using adaptive bounds which seem to be better
-        # for nn4sys benchmark with loose input bounds. Need confirmation
-        # for other cases.
-        self.lower_d = lower_k.detach() # saved for initializing optimized bounds
+        # Initialization consumes [1, batch, *activation_shape], including
+        # all neuron positions before sparse-feature selection.
+        self.init_d = lower_k.detach().unsqueeze(0)
 
         self.lw = self.mask_both * lower_k + self.mask_pos
+        if self.leaky_alpha > 0:
+            # A fully negative interval follows the fixed linear branch a*x.
+            negative = (1 - self.mask_pos - self.mask_both) * self.leaky_alpha
+            self.lw = self.lw + negative
+            self.uw = self.uw + negative
+        if self.get_bound_opt('same_slope', False):
+            self.uw = self.lw
+            if self.leaky_alpha > 0:
+                lower_y = F.leaky_relu(x.lower, negative_slope=self.leaky_alpha)
+                upper_y = F.leaky_relu(x.upper, negative_slope=self.leaky_alpha)
+            else:
+                lower_y, upper_y = F.relu(x.lower), F.relu(x.upper)
+            self.ub = torch.maximum(
+                lower_y - self.uw * x.lower,
+                upper_y - self.uw * x.upper)
 
     @staticmethod
     def dynamic_forward_relaxation(lower, upper, slope=None):
@@ -723,6 +821,7 @@ class BoundRelu(BoundTwoPieceLinear):
         return lb_lower_d, ub_lower_d, zero_coeffs
 
     def _backward_relaxation(self, last_lA, last_uA, x, start_node, unstable_idx):
+        self._require_convex_relaxation()
         # Usage of output constraints requires access to bounds of the previous iteration
         # (see _clear_and_set_new)
         if x is not None:
@@ -744,6 +843,7 @@ class BoundRelu(BoundTwoPieceLinear):
 
         lower_b = None  # ReLU does not have lower bound intercept (=0).
         alpha_lookup_idx = None  # For sparse-spec alpha.
+        same_slope = self.get_bound_opt('same_slope', False)
         if self.opt_stage in ['opt', 'reuse']:
             # Alpha-CROWN.
             lower_d = None
@@ -771,9 +871,8 @@ class BoundRelu(BoundTwoPieceLinear):
             self.zero_backward_coeffs_l = self.zero_backward_coeffs_u = zero_coeffs
             flag_expand = True  # we already have the spec dimension.
 
-            if self.relu_options == "same-slope":
-                # same-slope with optimized lower_d
-                # We force upper_d to be the same as lower_d, and compute the corresponding upper_b
+            if same_slope:
+                # Each optimized lower slope determines a parallel upper line.
                 lb_upper_d, lb_upper_b, ub_upper_d, ub_upper_b = self._relu_upper_opt_same_slope(lb_lower_d, ub_lower_d, upper_d, lower, upper)
 
         else:
@@ -792,7 +891,7 @@ class BoundRelu(BoundTwoPieceLinear):
                 lb_lower_d = lb_lower_d.unsqueeze(0) if last_lA is not None else None
                 ub_lower_d = ub_lower_d.unsqueeze(0) if last_uA is not None else None
 
-                if self.relu_options == "same-slope":
+                if same_slope:
                     upper_d = None
                     lb_upper_d = lb_upper_d.unsqueeze(0) if last_lA is not None else None
                     lb_upper_b = lb_upper_b.unsqueeze(0) if last_lA is not None else None
@@ -801,7 +900,7 @@ class BoundRelu(BoundTwoPieceLinear):
             else:
                 lower_d = lower_d.unsqueeze(0)
 
-        if self.opt_stage in ['opt', 'reuse'] and self.relu_options == "same-slope":
+        if self.opt_stage in ['opt', 'reuse'] and same_slope:
             # Remove upper_d and upper_b to avoid confusion later
             upper_d = None
             upper_b = None

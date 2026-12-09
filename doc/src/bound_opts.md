@@ -26,7 +26,7 @@ Arguments for optimizing bounds with the `CROWN-Optimized` method can be provide
 
 * `keep_best` (bool, default `True`): If `True`, save α, β and bounds at the best iteration. Otherwise the last iteration result is used.
 
-* `use_shared_alpha` (bool or `'network'`, default `False`): If `True`, all intermediate neurons from the same layer share the same set of α variables during bound optimization. For a very large model, enabling this option can save memory, at a cost of slightly looser bound. With `'network'`, each ReLU neuron has one α shared across specifications, backward start nodes, and lower and upper bounds. This mode supports ReLU only. Together with `activation_bound_option='same-slope'`, it defines one affine relaxation of the network, which can be read by either forward or backward propagation.
+* `use_shared_alpha` (bool or `'network'`, default `False`): If `True`, each neuron's α is shared across specifications for the same backward start node and bound side, saving memory at the cost of flexibility. With `'network'`, each ReLU neuron has one α shared across specifications, backward start nodes, and lower and upper bounds. This mode supports ReLU only. Together with `same_slope=True`, it defines one affine relaxation of the network, which can be read by either forward or backward propagation.
 
 * `reproduce_alpha_bounds` (bool, default `False`): Save bounds and α from one best iteration, selected by `loss_reduction_func`, so replaying those α reproduces the returned bounds. With shared α and multiple specifications, enable this option to avoid combining bounds from different iterations.
 
@@ -39,17 +39,69 @@ Arguments for optimizing bounds with the `CROWN-Optimized` method can be provide
 * `start_save_best` (float, default 0.5): Start to save optimized best bounds when current_iteration > int(iteration*start_save_best)
 
 
-## Activation Initialization (`activation_bound_option`)
+## ReLU lower-bound initialization
 
-There are different choices for the lower bound relaxation of unstable ReLU activations (see the [CROWN paper](https://arxiv.org/pdf/1811.00866.pdf)):
+`relu.lower_bound_init` selects the initial lower-bound relaxation for unstable
+ReLU activations (see the
+[CROWN paper](https://arxiv.org/pdf/1811.00866.pdf)). Pass it through the
+operator-specific options, for example
+`bound_opts={'relu': {'lower_bound_init': 'zero-lb'}}`:
 
-* `adaptive` (default): For unstable ReLU neurons, use lower slope 1 when the upper slope is greater than 0.5, and 0 otherwise (CROWN-Ada). Optimized CROWN learns the lower slopes from this initialization.
-
-* `same-slope`: Make the slope for lower bound the same as the upper bound.
+* `adaptive` (default): For unstable neurons, use lower slope 1 when the upper
+  slope is greater than 0.5, and lower slope 0 otherwise. This is CROWN-Ada in
+  the original CROWN paper.
 
 * `zero-lb`: Always use 0 as the slope of lower bound for unstable neurons.
 
 * `one-lb`: Always use 1 as the slope of lower bound for unstable neurons.
+
+## Same-slope relaxations
+
+`same_slope` is a top-level boolean option, defaulting to `False`. Setting it
+to `True` pairs the local lower and upper slopes for every supported nonlinear
+relaxation and takes precedence over `relu.lower_bound_init`.
+
+| Operator | CROWN | Forward | Alpha-CROWN |
+| --- | --- | --- | --- |
+| ReLU | Shared slopes | Shared slopes | Optimizes shared slopes |
+| Tanh, sigmoid, arctan, tangent on a pole-free interval, positive scalar odd-integer powers | Fixed shared slopes | Fixed shared slopes | Keeps the fixed shared slopes |
+| Sine, cosine | Fixed shared slopes | Fixed shared slopes | Keeps the fixed shared slopes |
+| HardTanh | Fixed shared slopes | Unsupported | Keeps the fixed shared slopes |
+
+Other perturbed nonlinear relaxations raise an operator-capability error before
+affine propagation, including when intermediate bounds are supplied. Affine
+and structural operators use their ordinary propagation. In mixed graphs,
+alpha-CROWN optimizes ReLU while retaining the other fixed shared-slope bounds.
+
+When no alpha activation is enabled and beta/output-constraint optimization is
+off, `alpha-CROWN` uses ordinary CROWN bounds and `forward-optimized` uses
+ordinary forward bounds. The corresponding ordinary CROWN query rules apply
+to `return_A` in this backward fallback; `forward-optimized` retains its
+restriction against `return_A`.
+
+The constraint pairs the local lower and upper slopes within each
+propagation direction. Ordinary alpha-CROWN can use different parameters for
+different queries, start nodes, and bound sides. With
+`use_shared_alpha='network'`, each ReLU neuron instead uses one parameter
+across those dimensions. `dynamic-forward-optimized` sets both options for
+its scoped search, so forward and reverse extraction read the same affine
+relaxation.
+
+### Configuration migration
+
+Replace `activation_bound_option='same-slope'` with
+`bound_opts={'same_slope': True}`. For `adaptive`, `zero-lb`, or `one-lb`, pass
+the selected value through `relu.lower_bound_init`, for example:
+
+```python
+bound_opts = {
+    'same_slope': False,
+    'relu': {'lower_bound_init': 'zero-lb'},
+}
+```
+
+The verifier exposes the constraint as `solver.crown.same_slope` in YAML and
+`--same_slope` on the command line.
 
 ## Other Options
 
@@ -59,6 +111,6 @@ There are different choices for the lower bound relaxation of unstable ReLU acti
 
 * `deterministic`: If `True`, make PyTorch use deterministic algorithms.
 
-* `clampmult_patches_padding_pos_masked` (bool, default `False`): If `True`, mark `Patches` returned by clamp multiplication as having padding positions already masked.
+* `clampmult_patches_padding_pos_masked` (bool, default `False`): If `True`, mark `Patches` returned by clamp multiplication as having padding positions already masked. ReLU's ordinary backward relaxation establishes this guarantee independently: its unfolded slopes are zero on padding cells. Cut-dependent ReLU propagation retains its own masking logic.
 
 * `matmul`: If set to `economic`, use a memory-efficient IBP implementation for relaxing the `matmul` operation when both arguments of `matmul` are perturbed, which does not expand all the elementary multiplications to save memory.

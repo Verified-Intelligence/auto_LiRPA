@@ -1,4 +1,4 @@
-"""Regression coverage for graph-owned S-shaped relaxation state."""
+"""Regression coverage for S-shaped relaxation tables, state, and bounds."""
 import copy
 
 import pytest
@@ -6,6 +6,8 @@ import torch
 import torch.nn as nn
 
 from auto_LiRPA import BoundedModule, BoundedTensor
+from auto_LiRPA.linear_bound import LinearBound
+from auto_LiRPA.operators.s_shaped import BoundAtan, BoundSigmoid, BoundTanh
 from auto_LiRPA.perturbations import PerturbationLpNorm
 
 
@@ -49,6 +51,75 @@ def _s_shaped_node(bounded_model):
     ]
     assert len(nodes) == 1
     return nodes[0]
+
+
+@pytest.mark.parametrize('dtype', (torch.float32, torch.float64))
+def test_tangent_lookup_selects_default_for_out_of_range_coordinates(dtype):
+    """Lookup indices retain grid semantics and select defaults beyond the table."""
+    node = BoundAtan()
+    node.step_pre = 0.25
+    table = torch.tensor([-7., -5., -3., -1.], dtype=dtype)
+    largest = torch.finfo(dtype).max
+    bounds = torch.tensor([
+        [-largest, -1e30, -0.25, 0., 0.125, 0.25, 0.5],
+        [0.75, 1., 1e30, largest, float('inf'), float('nan'), 3.],
+    ], dtype=dtype)
+    defaults = torch.tensor([
+        [10., 11., 12., 13., 14., 15., 16.],
+        [20., 21., 22., 23., 24., 25., 26.],
+    ], dtype=dtype)
+    expected = torch.tensor([
+        [-5., -5., -5., -5., -5., -3., -1.],
+        [20., 21., 22., 23., 24., 25., 26.],
+    ], dtype=dtype)
+    with pytest.warns(UserWarning):
+        actual = node.retrieve_from_precompute(table, bounds, defaults)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    in_range = node.retrieve_from_precompute(table, bounds[:1], defaults[:1])
+    torch.testing.assert_close(in_range, expected[:1], rtol=0, atol=0)
+
+
+@pytest.mark.filterwarnings('ignore:Pre-activation bounds are too loose')
+@pytest.mark.parametrize('operator', (BoundTanh, BoundSigmoid, BoundAtan))
+def test_s_shaped_lines_enclose_function_on_huge_finite_interval(operator):
+    """Endpoint fallback tangents enclose the function throughout a huge box."""
+    lower = torch.tensor([[-2.3e157]], dtype=torch.float64)
+    upper = torch.tensor([[1.7e157]], dtype=torch.float64)
+    points = torch.tensor([
+        [-2.3e157, -1e100, -1., -0.02, 0., 0.02, 1., 1e100, 1.7e157],
+    ], dtype=torch.float64)
+    node = operator()
+    node.bound_relax(LinearBound(lower=lower, upper=upper), init=True)
+    for coefficient in (node.lw, node.lb, node.uw, node.ub):
+        assert torch.isfinite(coefficient).all()
+    truth = node.act_func(points)
+    assert (node.lw * points + node.lb <= truth + 1e-12).all()
+    assert (node.uw * points + node.ub >= truth - 1e-12).all()
+
+
+@pytest.mark.filterwarnings('ignore:Pre-activation bounds are too loose')
+@pytest.mark.parametrize('method', ('IBP', 'forward', 'CROWN', 'alpha-CROWN'))
+@pytest.mark.parametrize('activation', ACTIVATIONS)
+def test_huge_finite_s_shaped_bounds_on_repeated_calls(activation, method):
+    """Repeated bound queries enclose the function's monotone output range."""
+    lower = torch.tensor([[-2.3e157]], dtype=torch.float64)
+    upper = torch.tensor([[1.7e157]], dtype=torch.float64)
+    model = activation()
+    bounded_model = BoundedModule(
+        model, torch.zeros_like(lower), device='cpu',
+        bound_opts={'optimize_bound_args': {'iteration': 2}})
+    bounded_input = BoundedTensor(
+        torch.zeros_like(lower), PerturbationLpNorm(x_L=lower, x_U=upper))
+    fresh = bounded_model.compute_bounds(x=(bounded_input,), method=method)
+    # alpha-CROWN initializes slopes by running forward on explicit inputs.
+    # The other methods reuse the previous input when x is None.
+    repeat_input = (bounded_input,) if method == 'alpha-CROWN' else None
+    reused = bounded_model.compute_bounds(x=repeat_input, method=method)
+    for actual_lower, actual_upper in (fresh, reused):
+        assert torch.isfinite(actual_lower).all()
+        assert torch.isfinite(actual_upper).all()
+        assert (actual_lower <= model(lower) + 1e-12).all()
+        assert (actual_upper >= model(upper) - 1e-12).all()
 
 
 @pytest.mark.parametrize('dtype', (torch.float32, torch.float64))

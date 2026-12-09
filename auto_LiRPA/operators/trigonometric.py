@@ -22,11 +22,21 @@ from torch.autograd import Function
 from .activation_base import BoundActivation
 from .base import Interval, OperatorCapabilityError, OperatorDomainError
 from .s_shaped import BoundSShaped
+from ..sdp.constraints.quadratic_bounds import symmetric_curvature_provider
+from ..sdp.constraints.sectors import area_first_minimax_sin_sector_centers, sin_sector_bounds
 
 
 class BoundSin(BoundSShaped):
     func, d_func = torch.sin, torch.cos
     n_table_entries = 1001
+    # SDP-CROWN: sin as a scalar function (see BoundTanh).
+    sdp_activation_kind = 'sin'
+    sdp_activation_sector_centers = staticmethod(
+        area_first_minimax_sin_sector_centers)
+    sdp_activation_sector_bounds = staticmethod(sin_sector_bounds)
+    sdp_activation_quadratic_bounds = staticmethod(
+        symmetric_curvature_provider(torch.sin, torch.cos, 1.0))
+    sdp_activation_lipschitz = 1.0
 
     def __init__(self, attr=None, inputs=None, output_index=0, options=None):
         super().__init__(attr, inputs, output_index, options)
@@ -45,6 +55,62 @@ class BoundSin(BoundSShaped):
         self.xl_upper_tb = None
         self.xu_lower_tb = None
         self.xu_upper_tb = None
+
+    def _supports_same_slope(self):
+        return True
+
+    def bound_relax(self, x, init=False, dim_opt=None):
+        if not self.get_bound_opt('same_slope', False):
+            return super().bound_relax(x, init=init, dim_opt=dim_opt)
+
+        self.require_finite_relaxation_bounds(
+            x.lower, x.upper, operator=self.activation_name)
+        period = 2 * torch.pi
+        full_period = x.upper - x.lower >= period
+        # Full-period boxes use the global range. Mask their endpoints before
+        # arithmetic so even finite boxes with overflowing widths stay finite.
+        lower = torch.where(full_period, 0., x.lower)
+        upper = torch.where(full_period, 0., x.upper)
+        width = upper - lower
+        midpoint = lower + width / 2
+        # sin(u)-sin(l) = 2*cos((l+u)/2)*sin((u-l)/2). The sinc form
+        # gives the chord slope continuously at zero width.
+        slope = torch.cos(midpoint) * torch.sinc(width / period)
+        # In exact arithmetic, min/max of g(t)=sin(t)-slope*t on the box
+        # give biases satisfying slope*t+lb <= sin(t) <= slope*t+ub.
+        # A closed interval's residual extrema occur at endpoints or where
+        # g'(t)=cos(t)-slope=0; a point box needs only its endpoint.
+        residual_lower = torch.sin(lower) - slope * lower
+        residual_upper = torch.sin(upper) - slope * upper
+        lower_bias = torch.minimum(residual_lower, residual_upper)
+        upper_bias = torch.maximum(residual_lower, residual_upper)
+
+        # Stationary points are +/-acos(slope)+2*n*pi. Each family has at most
+        # one point in a box shorter than a full period. Ceil selects its first
+        # member at or above lower; an absent member clamps to the endpoint
+        # upper. Together with the endpoints, this covers every residual extremum.
+        # Holding the candidates fixed avoids the singular derivative of acos
+        # at slopes +/-1; bias gradients still flow through slope and endpoints.
+        angle = torch.acos(slope.detach().clamp(-1., 1.))
+        for phase in (angle, -angle):
+            candidate = phase + torch.ceil((lower.detach() - phase) / period) * period
+            candidate = candidate.clamp(min=lower, max=upper)
+            residual = torch.sin(candidate) - slope * candidate
+            lower_bias = torch.minimum(lower_bias, residual)
+            upper_bias = torch.maximum(upper_bias, residual)
+
+        # Phase reduction and affine biases lose absolute precision with the
+        # angle's magnitude. Expand the enclosure before selecting its range.
+        roundoff = 8 * torch.finfo(lower.dtype).eps * (
+            1 + torch.maximum(lower.abs(), upper.abs()))
+        lower_bias = lower_bias - roundoff
+        upper_bias = upper_bias + roundoff
+        # Since -1 <= sin(t) <= 1, the horizontal enclosure is valid for any
+        # box. Either selection therefore preserves the bounding inequalities.
+        use_range = full_period | (upper_bias - lower_bias >= 2)
+        self.lw = self.uw = torch.where(use_range, 0., slope)
+        self.lb = torch.where(use_range, -1., lower_bias)
+        self.ub = torch.where(use_range, 1., upper_bias)
 
     def _ensure_precomputed(self, reference):
         """Create periodic relaxation tables for this node's graph state."""
@@ -68,14 +134,6 @@ class BoundSin(BoundSShaped):
         self.xu_lower_tb = self.get_lower_right_bound(self.all_table_x)
         self.xu_upper_tb = self.get_upper_right_bound(self.all_table_x)
         self._precomputed_table_key = key
-
-    def bound_relax(self, x, init=False, dim_opt=None):
-        if self.activation_bound_option == 'same-slope':
-            raise OperatorCapabilityError(
-                self.activation_name,
-                'same-slope relaxation is not supported for periodic operators',
-            )
-        return super().bound_relax(x, init=init, dim_opt=dim_opt)
 
     def d2_act_func(self, x):
         return -torch.sin(x)
@@ -487,7 +545,8 @@ class BoundCos(BoundSin):
         return torch.cos(x)
 
     def bound_relax(self, x, init=False, dim_opt=None):
-        # Shift the input by half_pi, and shifting the linear bounds back.
+        # cos(x)=sin(x+pi/2). A shifted line k*z+b becomes k*x+(b+k*pi/2),
+        # preserving its bounding inequality and its slope.
         half_pi = 0.5 * torch.pi
         x_shifted = SimpleNamespace()
         x_shifted.lower = x.lower + half_pi

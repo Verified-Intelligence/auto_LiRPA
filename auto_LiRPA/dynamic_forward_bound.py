@@ -38,7 +38,9 @@ The variables come in this order:
 - then, for each ReLU, one per unstable neuron (`lower < 0 < upper`),
   padded to the batch's maximum unstable count:
   `relu(z) = s * z + h * (1 + e)`, with the slope `s` and
-  half-width `h` of `BoundRelu.dynamic_forward_relaxation`.
+  half-width `h` of `BoundRelu.dynamic_forward_relaxation`;
+- for each other activation, one per neuron, from its same-slope relaxation
+  (`BoundActivation.bound_dynamic_forward`): `f(z) = k * z + v + r * e`.
 
 A ReLU takes the next free columns the first time a pass reaches it, and
 `dynamic_variable_ranges` records which columns each node took.
@@ -52,20 +54,20 @@ centre and generators of the nodes asked for.
 `method='dynamic-forward-optimized'` first chooses the slopes of the unstable
 ReLUs with the existing same-slope alpha-CROWN optimizer. Reverse mode reads
 its generators with the existing CROWN backward propagation, recording the
-coefficient of each ReLU error before propagating through that ReLU.
+coefficient of each ReLU error before propagating through that ReLU; graphs
+with other activations read their generators in forward mode.
 """
 from collections import Counter
 from contextlib import contextmanager, ExitStack
 from copy import copy
 from functools import partial
 
-import numpy as np
 import torch
 from .bounded_tensor import BoundedTensor
+from .bound_request import _validate_network_alpha
 from .linear_bound import LinearBound
+from .operators.activation_base import BoundActivation
 from .operators.linear import BoundLinear
-from .operators.relu import BoundRelu
-from .perturbations import PerturbationLpNorm
 from .utils import logger, prod, reduction_min
 
 from typing import TYPE_CHECKING
@@ -263,17 +265,6 @@ def _variable_slice(linear, offset, max_dim, ranges):
     return linear
 
 
-def _require_box_perturbation(ptb):
-    """Dynamic forward needs an explicit box: it gives each input coordinate a
-    variable over that coordinate's interval. A finite-p ball has no such
-    intervals, and bounding it as its centre would be unsound."""
-    if (type(ptb) is not PerturbationLpNorm or ptb.norm < np.inf
-            or ptb.x_L is None or ptb.x_U is None):
-        raise NotImplementedError(
-            'For dynamic forward bounds, only Linf (box) perturbations are '
-            'supported, and x_L and x_U must be explicitly provided.')
-
-
 def _substitute_input_box(linear, ptb):
     """Rewrite the input's `LinearBound` from `init` as
     `x = (x_L + x_U) / 2 + (x_U - x_L) / 2 * e`, with every variable on
@@ -300,6 +291,13 @@ def _relus_of(self: 'BoundedModule', nodes):
     return [r for r in self.relus if r.perturbed and r in ancestors]
 
 
+def _same_slope_activations_of(self: 'BoundedModule', nodes):
+    """The activations other than ReLU with variables that `nodes` depend on."""
+    ancestors = set().union(*(self._ancestors_of(n) for n in nodes))
+    return [n for n in ancestors if n.perturbed and type(n).bound_dynamic_forward
+            is BoundActivation.bound_dynamic_forward]
+
+
 def _generators_in_reverse(self: 'BoundedModule', root, node, generators):
     """Whether to read `generators` in reverse mode.
 
@@ -308,9 +306,16 @@ def _generators_in_reverse(self: 'BoundedModule', root, node, generators):
     of `G` asked for (`node`'s rows are all needed, for its bounds). So
     reverse mode is chosen when there are fewer rows than variables, for a
     single input box. `bound_opts['dynamic_forward']['generators']` can force
-    'forward' or 'reverse' instead of this 'auto' choice.
+    'forward' or 'reverse' instead of this 'auto' choice. Reverse mode reads
+    the errors of ReLUs only, so graphs with other activations use forward mode.
     """
     mode = self.bound_opts['dynamic_forward']['generators']
+    nodes = [node] + [self[name] for name in generators if name != node.name]
+    if _same_slope_activations_of(self, nodes):
+        if mode == 'reverse':
+            raise NotImplementedError(
+                'reverse mode is not implemented for activations other than ReLU')
+        return False
     if mode != 'auto':
         return mode == 'reverse'
     if self.batch_size != 1:
@@ -340,7 +345,7 @@ def _same_slope_alpha(self: 'BoundedModule', slopes=None):
     scoped = {**options, 'enable_opt_interm_bounds': False,
               'compare_crown_with_ibp': False,
               'clip_in_alpha_crown': False,
-              'activation_bound_option': 'same-slope',
+              'same_slope': True,
               'optimize_bound_args': {
                   **options['optimize_bound_args'],
                   'use_shared_alpha': 'network', 'enable_alpha_crown': True,
@@ -350,10 +355,15 @@ def _same_slope_alpha(self: 'BoundedModule', slopes=None):
                   'apply_output_constraints_to': [], 'tighten_input_bounds': False,
                   'directly_optimize': [], 'mixed_precision_dtype': None,
                   'loss_reduction_func': reduction_min}}
-    activations = self.get_enabled_opt_act()
-    if any(type(n) is not BoundRelu for n in activations):
-        raise NotImplementedError('Network-wide alpha sharing supports ReLU only.')
-    saved_options = [(n, n.options) for n in self.nodes()]
+    # Network-wide alpha sharing applies to every active optimizable
+    # activation in this scoped solve, and its parameterization is ReLU-only.
+    activations = [
+        n for n in self.optimizable_activations
+        if (n in self.bound_ancestors and n.perturbed
+            and not getattr(n, 'is_linear_op', False))
+    ]
+    _validate_network_alpha(activations)
+    saved_options = [(n, n.options, n.bound_opts) for n in self.nodes()]
     cut_used = self.cut_used
     constraints_optimized = self.constraints_optimized
     # Native alpha-CROWN uses backward(); do not accumulate into the model's
@@ -367,14 +377,16 @@ def _same_slope_alpha(self: 'BoundedModule', slopes=None):
             self.bound_opts, self.cut_used = scoped, False
             for p, _ in grads:
                 p.grad = None
-            for n, _ in saved_options:
-                n.options = scoped
+            # Both option views describe the same scoped relaxation: alpha
+            # sharing and the global shared-slope constraint must agree.
+            for n, _, _ in saved_options:
+                n.options = n.bound_opts = scoped
             yield scoped
         finally:
             self.bound_opts, self.cut_used = options, cut_used
             self.constraints_optimized = constraints_optimized
-            for n, previous in saved_options:
-                n.options = previous
+            for n, previous, bound_opts in saved_options:
+                n.options, n.bound_opts = previous, bound_opts
             for p, grad in grads:
                 p.grad = grad
 
@@ -471,12 +483,6 @@ def forward_general_dynamic_optimized(self: 'BoundedModule', C=None,
     search uses detached inputs and specifications; evaluation uses the
     original inputs and leaves its normal compute_bounds state on the module.
     """
-    if self.batch_size != 1:
-        raise NotImplementedError(
-            'dynamic-forward-optimized searches the slopes of one box')
-    root = next(r for r in self.roots()
-                if getattr(r, 'perturbation', None) is not None)
-    _require_box_perturbation(root.perturbation)
     input_nodes = [self[name] for name in self.input_name
                    if self[name].model_input_index is not None]
     # Root names include parameters; runtime inputs use their binding indices.

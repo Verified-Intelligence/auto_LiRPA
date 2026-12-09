@@ -47,6 +47,21 @@ class OperatorCapabilityError(RuntimeError):
         super().__init__(f'{operator}: {message}')
 
 
+class UndefinedRelaxation:
+    """Elements of one input without a lower or upper affine relaxation.
+
+    Each masked input element identifies the corresponding output element,
+    with broadcasting when the operator expands the input.
+    """
+
+    __slots__ = ('no_lower', 'no_upper', 'input_index')
+
+    def __init__(self, no_lower, no_upper, input_index=0):
+        self.no_lower = no_lower
+        self.no_upper = no_upper
+        self.input_index = input_index
+
+
 def not_implemented_op(node, func):
     message = (
         f'Function `{func}` of `{node}` is not supported yet.'
@@ -86,7 +101,7 @@ class Bound(nn.Module):
 
         options (dict): Bound options.
 
-    Be sure to run `super().__init__(attr, inputs, output_index, options, device)`
+    Be sure to run `super().__init__(attr, inputs, output_index, options)`
     first in the `__init__` function.
     """
 
@@ -119,10 +134,11 @@ class Bound(nn.Module):
         self.from_complex_node = None
         # Jacobian graph construction treats fixed-output nodes as leaves.
         self.blocks_jacobian = False
-        # If True, when we are computing intermediate bounds for these ops,
-        # we simply use IBP to propagate bounds from its input nodes
-        # instead of CROWN. Currently only operators with a single input can be
-        # supported.
+        # If True, intermediate bounds for this node are computed by IBP from
+        # the bounds of inputs[0] instead of a separate CROWN pass. Set it only
+        # when that is never looser than CROWN (elementwise functions and
+        # operators that only rearrange values) and every other input is fixed.
+        # See doc/src/operator_development.md.
         self.ibp_intermediate = False
         # Operator support for splits over perturbed operands. Verifier policy
         # is applied through disabled_split_nodes.
@@ -135,7 +151,6 @@ class Bound(nn.Module):
             self.loss_fusion = options['loss_fusion']
         else:
             self.loss_fusion = False
-        self.options = options
         # Use `default_interval_propagate`
         self.use_default_ibp = False
         # If set to true, the backward bound output of this node is 0.
@@ -191,12 +206,15 @@ class Bound(nn.Module):
                     f'NaN detected in {context} {side} bound of {node_name}')
 
     def require_finite_relaxation_bounds(
-            self, lower, upper, *, operator):
+            self, lower, upper, *, operator, input_index=0):
         """Reject concrete endpoints unsupported by an affine relaxation.
 
         Call this where a bound method constructs affine slopes or biases from
         pre-activation bounds. Relaxations with a sound unbounded-domain case
         do not need this check.
+
+        input_index identifies the graph operand whose elements label the
+        undefined relaxation. Use None for operators that mix input elements.
         """
         # A finite sum proves both real endpoints finite, with one joint
         # finiteness reduction. Overflow of finite endpoints merely takes the
@@ -212,9 +230,31 @@ class Bound(nn.Module):
         self.check_bound_invariants(
             lower, upper,
             context='linear bound propagation pre-activation')
-        raise OperatorCapabilityError(
+        error = OperatorCapabilityError(
             operator,
             'affine bound propagation requires finite input bounds')
+        if input_index is not None:
+            undefined = ~(finite | (lower > upper))
+            error.undefined = UndefinedRelaxation(
+                undefined, undefined, input_index=input_index)
+        raise error
+
+    def _require_finite_relaxation_input(
+            self, lower, upper, *, operator, input_index):
+        """Run the operator's check and label any elementwise failure.
+
+        input_index=None requests an operator-wide failure for mixed outputs.
+        """
+        try:
+            self.require_finite_relaxation_bounds(lower, upper, operator=operator)
+        except OperatorCapabilityError as error:
+            undefined = getattr(error, 'undefined', None)
+            if isinstance(undefined, UndefinedRelaxation):
+                if input_index is None:
+                    del error.undefined
+                else:
+                    undefined.input_index = input_index
+            raise
 
     def __repr__(self, attrs=None):
         inputs = ', '.join([node.name for node in self.inputs])

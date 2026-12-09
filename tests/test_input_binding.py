@@ -138,3 +138,41 @@ def test_graph_editing_updates_model_input_binding():
     bounded_model.delete_node(extra)
     assert extra.name not in bounded_model.input_name
     assert extra.name not in bounded_model.root_names
+
+
+@pytest.mark.parametrize('method', ['IBP', 'CROWN', 'CROWN-IBP'])
+def test_bounded_tensor_can_keep_the_autograd_history_of_its_center(method):
+    class BatchedLinear(nn.Module):
+        def forward(self, x, weight):
+            # weight: [batch, in, out], one copy per sample.
+            return torch.matmul(x.unsqueeze(1), weight).squeeze(1)
+
+    x = torch.tensor([[1., -2.], [3., 1.]], dtype=torch.float64)
+    shared = nn.Parameter(torch.tensor([[.5, -1.], [2., .25]], dtype=torch.float64))
+    bounded = BoundedModule(
+        BatchedLinear(), (x, shared.detach().expand(2, 2, 2)), device='cpu')
+    ptb = PerturbationLpNorm(eps=.1)
+
+    def upper_bound(weight):
+        _, upper = bounded.compute_bounds(x=(x, weight), method=method)
+        return upper
+
+    # The default is a detached leaf, and so is its clone: no gradient
+    # reaches the shared weight.
+    weight = BoundedTensor(shared.expand(2, 2, 2), ptb)
+    assert weight.is_leaf and weight.clone().is_leaf
+    upper_bound(weight).sum().backward()
+    assert shared.grad is None
+
+    weight = BoundedTensor(shared.expand(2, 2, 2), ptb, detach=False)
+    assert not weight.is_leaf
+    expected_upper = x @ shared + .1 * x.abs().sum(1, keepdim=True)
+    # d(sum of upper bounds)/d shared[i, o] sums x[b, i] over the batch.
+    expected_grad = x.sum(0, keepdim=True).t().expand(2, 2)
+    # clone() keeps the autograd history as well.
+    for center in (weight, weight.clone()):
+        shared.grad = None
+        upper = upper_bound(center)
+        torch.testing.assert_close(upper, expected_upper)
+        upper.sum().backward()
+        torch.testing.assert_close(shared.grad, expected_grad)

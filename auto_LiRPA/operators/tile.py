@@ -27,21 +27,27 @@ class BoundTile(Bound):
         return x.repeat(repeats.tolist())
 
     def bound_backward(self, last_lA, last_uA, *x, **kwargs):
-        assert not self.is_input_perturbed(1)
-        repeats = x[1].forward_value
+        """Sum dense coefficients over fixed positive, batch-preserving repeats."""
+        if self.is_input_perturbed(1):
+            raise OperatorCapabilityError(self, 'Tile backward requires fixed repeats')
+        repeats = x[1].forward_value.tolist()
+        if repeats[0] != 1 or any(repeat <= 0 for repeat in repeats):
+            raise OperatorCapabilityError(
+                self, 'Tile backward requires positive repeats and a batch repeat of one')
 
         def _bound_oneside(A):
             if A is None:
                 return None
-            # block_shape: (specs, d1/r1, r1, d2/r2, r2, ..., dn/rn, rn)
-            # Reshaping A to block_shape and sum along the "r" dimensions
-            # is equivalent to summing up all block fragments of A.
+            if not isinstance(A, Tensor):
+                raise OperatorCapabilityError(
+                    self, 'Tile backward supports dense tensor coefficients')
+            # Each output axis contains whole repeated input blocks, giving
+            # (spec, repeat_0, input_0, repeat_1, input_1, ...). Sum repeat axes.
             block_shape = [A.shape[0]]
             axes_to_sum = []
-            for i in range(len(repeats)):
-                block_shape.append(A.size(i + 1) // repeats[i].item())
-                block_shape.append(repeats[i].item())
-                axes_to_sum.append(2 * i + 2)
+            for i, repeat in enumerate(repeats):
+                block_shape.extend((repeat, A.size(i + 1) // repeat))
+                axes_to_sum.append(2 * i + 1)
             reshaped_A = A.reshape(*block_shape)
             next_A = reshaped_A.sum(dim=axes_to_sum)
             return next_A

@@ -41,8 +41,11 @@ parser.add_argument("--lr", type=float, default=5e-4, help='learning rate')
 parser.add_argument("--scheduler_name", type=str, default="SmoothedScheduler",
                     choices=["LinearScheduler", "AdaptiveScheduler", "SmoothedScheduler", "FixedScheduler"], help='epsilon scheduler')
 parser.add_argument("--scheduler_opts", type=str, default="start=3,length=60", help='options for epsilon scheduler')
-parser.add_argument("--bound_opts", type=str, default=None, choices=["same-slope", "zero-lb", "one-lb"],
-                    help='bound options')
+parser.add_argument("--relu_lower_bound_init", type=str, default="adaptive",
+                    choices=["adaptive", "zero-lb", "one-lb"],
+                    help='ReLU bound initialization')
+parser.add_argument("--same_slope", action="store_true",
+                    help='require lower and upper relaxations to share a slope')
 parser.add_argument("--conv_mode", type=str, choices=["matrix", "patches"], default="patches")
 parser.add_argument("--save_model", type=str, default='')
 
@@ -189,7 +192,10 @@ def main(args):
 
     ## Step 3: wrap model with auto_LiRPA
     # The second parameter dummy_input is for constructing the trace of the computational graph.
-    model = BoundedModule(model_ori, dummy_input, bound_opts={'activation_bound_option':args.bound_opts, 'conv_mode': args.conv_mode}, device=args.device)
+    model = BoundedModule(model_ori, dummy_input, bound_opts={
+        'relu': {'lower_bound_init': args.relu_lower_bound_init},
+        'same_slope': args.same_slope,
+        'conv_mode': args.conv_mode}, device=args.device)
 
     ## Step 4 prepare optimizer, epsilon scheduler and learning rate scheduler
     opt = optim.Adam(model.parameters(), lr=args.lr)

@@ -19,7 +19,10 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from .s_shaped import BoundSShaped
+from ..sdp.constraints.quadratic_bounds import symmetric_curvature_provider
+from ..sdp.constraints.sectors import area_first_minimax_gelu_sector_centers, gelu_sector_bounds
 from .base import Interval, logger
+from .activation_base import secant_slope
 
 
 SQRT_2 = math.sqrt(2)
@@ -37,6 +40,15 @@ def _gelu_second_derivative(x):
 
 class BoundGelu(BoundSShaped):
     sqrt_2 = SQRT_2
+    # SDP-CROWN: GELU as a scalar function (see BoundTanh).
+    sdp_activation_kind = 'gelu'
+    sdp_activation_sector_centers = staticmethod(
+        area_first_minimax_gelu_sector_centers)
+    sdp_activation_sector_bounds = staticmethod(gelu_sector_bounds)
+    sdp_activation_quadratic_bounds = staticmethod(
+        symmetric_curvature_provider(F.gelu, _gelu_derivative, 1.0))
+    # max gelu' = 1.1289... at z = sqrt(2), rounded up
+    sdp_activation_lipschitz = 1.1290
 
     def __init__(self, attr=None, inputs=None, output_index=0, options=None):
         super().__init__(
@@ -247,7 +259,7 @@ class BoundGelu(BoundSShaped):
         y_l, y_u = func(lower), func(upper)
         # k_direct is the slope of the line directly connect
         # (lower, func(lower)), (upper, func(upper)).
-        k_direct = k = (y_u - y_l) / (upper - lower).clamp(min=1e-8)
+        k_direct = k = secant_slope(lower, upper, y_l, y_u)
 
         # Fixed bounds that cannot be optimized. self.mask_neg are the masks
         # for neurons with upper bound <= 0.
@@ -417,19 +429,91 @@ class BoundGelu(BoundSShaped):
                 mask=torch.logical_xor(self.mask_left, mask_direct), type='upper',
                 k=dfunc(d_upper_left), x0=d_upper_left)
 
+    def _supports_same_slope(self):
+        return True
+
     def bound_relax(self, x, init=False, dim_opt=None):
         self.require_finite_relaxation_bounds(x.lower, x.upper, operator='gelu')
+        if self.get_bound_opt('same_slope', False):
+            if init:
+                self.init_linear_relaxation(x, dim_opt)
+            self.bound_relax_impl_same_slope(x, self.act_func, self.d_act_func)
+            return
         self._ensure_precomputed(x.lower)
         if init:
             self.init_linear_relaxation(x, dim_opt)
         self.bound_relax_impl(x, self.act_func, self.d_act_func)
 
+    def bound_relax_impl_same_slope(self, x, func, dfunc):
+        """Same-slope relaxation of GELU (chord slope `k`).
+
+        The biases are the extrema of `g(t) = f(t) - k t`. `f'` is monotone on the pieces
+        cut by `-sqrt(2)` and `sqrt(2)`, so each piece holds at most one zero of `g'`,
+        bracketed by bisection; the margin `max(|g'(a)|, |g'(b)|) (b - a)` of the final
+        bracket `[a, b]` encloses `g` at the zero. Cut points and brackets are held fixed
+        during differentiation.
+        """
+        lower, upper = x.lower, x.upper
+        y_l, y_u = func(lower), func(upper)
+        width = upper - lower
+        safe_width = torch.where(width > 0, width, torch.ones_like(width))
+        k = torch.where(width > 0, (y_u - y_l) / safe_width, dfunc(lower))
+
+        # 1. Cut points [..., 4]: the two ends and -sqrt(2), sqrt(2) clamped into the interval.
+        low, high = lower.detach(), upper.detach()
+        cut = torch.full_like(low, self.sqrt_2)
+        points = torch.stack(
+            (low, torch.minimum(torch.maximum(-cut, low), high),
+             torch.minimum(torch.maximum(cut, low), high), high), dim=-1)
+        slope = k.unsqueeze(-1)
+        values = func(points) - slope * points
+        lower_bias = values.min(dim=-1).values
+        upper_bias = values.max(dim=-1).values
+
+        # 2. The three pieces [..., 3]; g' changing sign over a piece means a zero inside.
+        fixed_slope = slope.detach()
+        left, right = points[..., :-1], points[..., 1:]
+        residual_left = dfunc(left) - fixed_slope
+        residual_right = dfunc(right) - fixed_slope
+        active = (right > left) & (residual_left * residual_right < 0)
+        for _ in range(8 + torch.finfo(lower.dtype).bits):
+            middle = 0.5 * left + 0.5 * right
+            residual_middle = dfunc(middle) - fixed_slope
+            # The zero is on the side of `middle` where the sign changes.
+            keep_right = active & ((residual_middle > 0) == (residual_left > 0))
+            keep_left = active & ~keep_right
+            left = torch.where(keep_right, middle, left)
+            residual_left = torch.where(keep_right, residual_middle, residual_left)
+            right = torch.where(keep_left, middle, right)
+            residual_right = torch.where(keep_left, residual_middle, residual_right)
+
+        # 3. The value of g at a zero, enclosed from the bracket.
+        at_bracket = func(left) - slope * left
+        margin = torch.maximum(residual_left.abs(), residual_right.abs()) * (right - left)
+        infinity = torch.full_like(at_bracket, torch.inf)
+        lower_bias = torch.minimum(
+            lower_bias, torch.where(active, at_bracket - margin, infinity).min(dim=-1).values)
+        upper_bias = torch.maximum(
+            upper_bias, torch.where(active, at_bracket + margin, -infinity).max(dim=-1).values)
+
+        self.add_linear_relaxation(
+            mask=None, type='lower', k=k, x0=0, y0=lower_bias)
+        self.add_linear_relaxation(
+            mask=None, type='upper', k=k, x0=0, y0=upper_bias)
+
     def interval_propagate(self, *v):
-        pl, pu = self.forward(v[0].lower), self.forward(v[0].upper)
-        pl, pu = torch.min(pl, pu), torch.max(pl, pu)
-        min_global = self.forward(v[0].lower.new_tensor(-0.7517916))
-        pl, pu = torch.min(min_global, torch.min(pl, pu)), torch.max(pl, pu)
-        return Interval(pl, pu)
+        lower, upper = v[0].lower, v[0].upper
+        value_lower, value_upper = self.forward(lower), self.forward(upper)
+        minimum = torch.minimum(value_lower, value_upper)
+        # GELU decreases to its unique minimizer and then increases.
+        # The maximum is at an endpoint. The minimum also considers the
+        # stationary point when it lies strictly between the endpoints.
+        minimizer = lower.new_tensor(-0.7517915246935645)
+        contains_minimizer = (lower < minimizer) & (minimizer < upper)
+        minimum = torch.where(
+            contains_minimizer,
+            torch.minimum(minimum, self.forward(minimizer)), minimum)
+        return Interval(minimum, torch.maximum(value_lower, value_upper))
 
 
 class GELUOp(torch.autograd.Function):
