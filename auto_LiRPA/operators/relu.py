@@ -1332,12 +1332,18 @@ class BoundReluGrad(BoundActivation):
 
     def bound_backward(self, last_lA, last_uA, g, g_relu, g_relu_rev, preact,
                        **kwargs):
-        mask_active = (preact.lower > 0).to(dtype=preact.lower.dtype)
-        mask_inactive = (preact.upper < 0).to(dtype=preact.upper.dtype)
+        preact_lower, preact_upper = preact.lower, preact.upper
+        # The gradient may have an extra axis after the batch dimension (batch, 1, hidden)
+        # that preact bounds lack (batch, hidden). Unsqueeze so mask is per element.
+        if len(self.output_shape) == preact_lower.ndim + 1:
+            preact_lower = preact_lower.unsqueeze(1)
+            preact_upper = preact_upper.unsqueeze(1)
+        mask_active = (preact_lower > 0).to(dtype=preact_lower.dtype)
+        mask_inactive = (preact_upper < 0).to(dtype=preact_upper.dtype)
         mask_unstable = 1 - mask_active - mask_inactive
 
         if self.recurjac and self.inputs[0].perturbed:
-            upper_grad = preact.upper >= 0
+            upper_grad = preact_upper >= 0
             lower_interval = self.inputs[0].lower * upper_grad
             upper_interval = self.inputs[0].upper * upper_grad
         else:
